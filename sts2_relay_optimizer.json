@@ -1,0 +1,12 @@
+{
+  "id": "sts2_relay_optimizer",
+  "name": "杀戮尖塔2联机优化",
+  "author": "Codex",
+  "version": "1.1.0",
+  "description": "Server-routed multiplayer rooms with reconnect grace and native network-wait UI.",
+  "has_dll": true,
+  "has_pck": false,
+  "affects_gameplay": false,
+  "min_game_version": "0.114.0"
+}
+
