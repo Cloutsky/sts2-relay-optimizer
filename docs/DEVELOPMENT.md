@@ -297,6 +297,20 @@ GitHub 发布优先使用 `GH_TOKEN`/`GITHUB_TOKEN`，否则读取 Git Credentia
 Manager 中已有的 GitHub 凭据。创建 Release 时会先上传为草稿，全部附件成功后
 才公开。
 
+只修改创意工坊标题、描述、标签或更新说明、且不改变客户端二进制时，使用
+元数据重发模式：
+
+```powershell
+pwsh -NoProfile -File .\scripts\release-update.ps1 `
+  -WorkshopMetadataOnly `
+  -ChangeType BugFix `
+  -Summary "更新创意工坊说明与链接"
+```
+
+该模式保持 `VERSION` 不变，只重新上传当前 `workshop.json`，同步更新
+`releases/workshop-<版本>/` 中的页面副本与 `SHA256SUMS.txt`，提交并推送源码
+分支；不会重新构建模组或创建服务器 Release。
+
 只有排障或局部重试时才应使用 `-SkipSteamUpload`、`-SkipGitHubRelease`、
 `-SkipTests` 或 `-NoCommit`。普通修复不得改变 `CLIENT_VERSION`；若协议或房间
 兼容规则改变，先确定新的 `ProtocolVersion`，再显式传入

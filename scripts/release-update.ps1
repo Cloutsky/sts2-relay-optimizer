@@ -23,6 +23,8 @@ param(
 
     [switch]$NoCommit,
 
+    [switch]$WorkshopMetadataOnly,
+
     [switch]$ClientCompatibilityChanged,
 
     [int]$ProtocolVersion = 0
@@ -467,6 +469,104 @@ foreach ($path in @($manifestPath, $clientVersionPath, $changelogPath, $workshop
 }
 if (-not (Test-Path -LiteralPath $serverVersionPath)) {
     Write-Utf8File -Path $serverVersionPath -Content '1.1.0'
+}
+
+if ($WorkshopMetadataOnly) {
+    $releaseVersion = (Get-Content -LiteralPath $clientVersionPath -Raw).Trim()
+    $workshop = Get-Content -LiteralPath $workshopJson -Raw | ConvertFrom-Json
+    $description = [string]$workshop.description
+    if ($description -notmatch [regex]::Escape($releaseVersion)) {
+        throw "Workshop description does not contain version $releaseVersion."
+    }
+    if ($description -notmatch [regex]::Escape(
+            'https://github.com/Cloutsky/sts2-relay-optimizer')) {
+        throw 'Workshop description does not contain the project GitHub URL.'
+    }
+
+    $archiveRoot = Join-Path $projectRoot "releases\workshop-$releaseVersion"
+    $archiveWorkshopJson = Join-Path $archiveRoot 'sts2_relay_optimizer\workshop.json'
+    $metadataPlan = [pscustomobject]@{
+        Action = 'Republish workshop metadata'
+        Version = $releaseVersion
+        Summary = $Summary
+        Steam = 'upload'
+        Archive = $archiveRoot
+        SourcePush = $SourceBranch
+        GitHubRelease = 'skipped'
+    }
+    if ($DryRun) {
+        $metadataPlan | ConvertTo-Json
+        return
+    }
+
+    if (-not (Test-Path -LiteralPath $uploader)) {
+        throw "ModUploader not found: $uploader"
+    }
+    if (-not (Test-Path -LiteralPath $archiveWorkshopJson)) {
+        throw "Workshop archive not found: $archiveWorkshopJson"
+    }
+    $gameAssembly = Join-Path $GameRoot 'data_sts2_windows_x86_64\sts2.dll'
+    if (-not (Test-Path -LiteralPath $gameAssembly)) {
+        throw "Game assembly not found: $gameAssembly"
+    }
+    $running = Get-Process SlayTheSpire2 -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.Path -and $_.Path.StartsWith(
+                [IO.Path]::GetFullPath($GameRoot),
+                [StringComparison]::OrdinalIgnoreCase)
+        }
+    if ($running) {
+        throw 'Slay the Spire 2 is running. Fully close the game before releasing.'
+    }
+
+    Write-Output "Republishing Steam Workshop metadata for $releaseVersion..."
+    Push-Location $UploaderRoot
+    try {
+        & .\ModUploader.exe upload -w '.\sts2_relay_optimizer'
+        if ($LASTEXITCODE -ne 0) {
+            throw "ModUploader failed with exit code $LASTEXITCODE."
+        }
+    } finally {
+        Pop-Location
+    }
+
+    Copy-Item `
+        -LiteralPath $workshopJson `
+        -Destination $archiveWorkshopJson `
+        -Force
+    New-Sha256Sums `
+        -Root $archiveRoot `
+        -OutputPath (Join-Path $archiveRoot 'SHA256SUMS.txt')
+    Write-Output "Updated workshop archive: $archiveRoot"
+
+    $pending = @(Run-Git @('status', '--porcelain'))
+    if (-not $NoCommit -and $pending.Count -gt 0) {
+        Run-Git @('add', '-A', '--', '.') | Out-Null
+        Run-Git @(
+            'commit',
+            '-m',
+            "docs: 更新 $releaseVersion 创意工坊说明"
+        ) | Out-Null
+        Write-Output 'Committed workshop metadata update.'
+    }
+
+    $remoteUrl = "https://github.com/$Repository.git"
+    Write-Output "Pushing metadata update to $SourceBranch..."
+    $savedPrompt = $env:GIT_TERMINAL_PROMPT
+    $env:GIT_TERMINAL_PROMPT = '0'
+    try {
+        Run-Git @(
+            '-c', 'credential.interactive=never',
+            'push', $remoteUrl,
+            "HEAD:refs/heads/$SourceBranch"
+        ) | Write-Output
+    } finally {
+        $env:GIT_TERMINAL_PROMPT = $savedPrompt
+    }
+
+    Write-Output $metadataPlan
+    Write-Output 'PASS: workshop metadata update completed.'
+    return
 }
 
 $baseCommitResult = Run-Git @('log', '-1', '--format=%H', '--', 'VERSION') -AllowFailure
