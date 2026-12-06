@@ -1,0 +1,14 @@
+{
+  "title": "联机优化（使用自定义服务器联机）/sts2 relay optimizer",
+  "description": "[h1]注意！此模组需要一个可使用的服务器与公网ip才能用！！！[/h1][h2]未来可能加入对内网穿透和其他模组的支持，目前兼容玩法类mod[/h2][h2]杀戮尖塔2联机优化[/h2]\n[b]版本：1.1.2[/b]\n适用游戏版本：0.114.0+\n\n通过自己的服务器中转《杀戮尖塔2》多人联机，减少卡顿提高稳定性，并允许非正版玩家创建并加入。支持与原版联机间的无缝切换，适合群聊等固定场景使用。欢迎大家反馈！\n\n[h3]主要功能[/h3]\n[list]\n[*]连接自己的中转服务器\n[*]服务器房间发现与加入\n[*]短暂断线宽限与自动恢复\n[*]游戏内服务器、端口和昵称设置\n[*]保留原版建房、房间等待和局内界面\n[/list]\n\n[h3]使用步骤[/h3]\n[list]\n[*]安装并启用本模组\n[*]进入主菜单右下角的“联机优化设置”\n[*]填写服务器地址和端口\n[*]测试连接并保存\n[/list]\n\n[h3]注意事项[/h3]\n[list]\n[*]同一房间的玩家必须使用相同游戏版本和相同模组版本\n[*]所有玩家必须连接同一个中转服务器\n[*]中转服务器的程序请在https://github.com/Cloutsky/sts2-relay-optimizer/releases/tag/v1.1.0下载，需要同时放行 TCP 和 UDP\n[/list]\n\n[hr][/hr]\n[h2]STS2 Relay Optimizer[/h2]\n[b]Version: 1.1.2[/b]\nGame version: 0.114.0+\n\nRoute Slay the Spire 2 multiplayer sessions through your own server to reduce lag and improve stability. Players without a retail Steam copy can also create and join rooms. The mod supports seamless switching between relay and vanilla multiplayer, making it well suited to fixed groups such as community chats. Feedback is welcome!\n\n[h3]Main Features[/h3]\n[list]\n[*]Connect to your own relay server\n[*]Discover and join relay-hosted rooms\n[*]Short disconnect grace period with automatic recovery\n[*]In-game server, port, and nickname settings\n[*]Keep the vanilla room creation, lobby, and in-run UI\n[/list]\n\n[h3]How to Use[/h3]\n[list]\n[*]Install and enable the mod\n[*]Open Relay Settings in the bottom-right corner of the main menu\n[*]Enter the server address and port\n[*]Test the connection and save\n[/list]\n\n[h3]Important Notes[/h3]\n[list]\n[*]All players in the same room must use the same game and mod version\n[*]All players must connect to the same relay server\n[*]Download the relay server from https://github.com/Cloutsky/sts2-relay-optimizer/releases/tag/v1.1.0 and allow both TCP and UDP\n[/list]",
+  "visibility": "public",
+  "changeNote": "1.1.2 修复模组不一致导致玩家会话残留、修改模组后无法重新加入的问题，并限制联机设置入口只在主菜单和多人模式选择界面显示",
+  "tags": [
+    "Multiplayer",
+    "Quality of Life",
+    "Simplified Chinese",
+    "English"
+  ],
+  "dependencies": [],
+  "contentDescriptors": []
+}

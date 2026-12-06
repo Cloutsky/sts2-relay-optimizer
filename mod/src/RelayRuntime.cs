@@ -682,6 +682,7 @@ internal sealed class RelayClientInitializer : IClientConnectionInitializer
                 _netId,
                 _nickname,
                 cancelToken);
+            runtime.AttachNetService(netService);
             ENetClient client = new(netService);
             netService.Initialize(client, PlatformType.None);
             NetErrorInfo? result = await client.ConnectToHost(
@@ -694,7 +695,6 @@ internal sealed class RelayClientInitializer : IClientConnectionInitializer
                 await runtime.DisposeAsync();
                 return result;
             }
-            runtime.AttachNetService(netService);
             return null;
         }
         catch (OperationCanceledException)
@@ -834,10 +834,19 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
     {
         _netService = netService;
         netService.Disconnected += HandleDisconnected;
+        netService.ConnectionFailed += HandleConnectionFailed;
     }
 
     private void HandleDisconnected(NetErrorInfo info)
     {
+        _ = DisposeAsync();
+    }
+
+    private void HandleConnectionFailed(NetErrorInfo info)
+    {
+        // Mod/version mismatches fail during the game handshake, before the transport
+        // reports Disconnected. Release the server session immediately so retries can
+        // use the same NetId after the player changes their mods.
         _ = DisposeAsync();
     }
 
@@ -1056,6 +1065,7 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
         if (_netService != null)
         {
             _netService.Disconnected -= HandleDisconnected;
+            _netService.ConnectionFailed -= HandleConnectionFailed;
         }
         RelayNetworkPause.Reset();
         _localProxy.Dispose();

@@ -3,6 +3,7 @@ using HarmonyLib;
 using MegaCrit.Sts2.Core.Helpers;
 using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.Screens.MainMenu;
+using MegaCrit.Sts2.Core.Nodes.Screens.ScreenContext;
 
 namespace Sts2RelayOptimizer;
 
@@ -17,6 +18,7 @@ internal static class RelaySettingsUi
         {
             if (__instance.GetNodeOrNull<Button>(ButtonName) != null)
             {
+                UpdateButtonVisibility();
                 return;
             }
 
@@ -66,7 +68,41 @@ internal static class RelaySettingsUi
             }
             button.Connect(BaseButton.SignalName.Pressed, Callable.From(() => Open(__instance)));
             __instance.AddChild(button);
+            UpdateButtonVisibility();
         }
+    }
+
+    [HarmonyPatch(typeof(ActiveScreenContext), nameof(ActiveScreenContext.Update))]
+    private static class ActiveScreenChangedPatch
+    {
+        private static void Postfix()
+        {
+            UpdateButtonVisibility();
+        }
+    }
+
+    private static void UpdateButtonVisibility()
+    {
+        NGame? game = NGame.Instance;
+        if (game == null || !GodotObject.IsInstanceValid(game))
+        {
+            return;
+        }
+
+        NMainMenu? mainMenu = game.MainMenu;
+        if (mainMenu == null || !GodotObject.IsInstanceValid(mainMenu))
+        {
+            return;
+        }
+
+        Button? button = mainMenu.GetNodeOrNull<Button>(ButtonName);
+        if (button == null || !GodotObject.IsInstanceValid(button))
+        {
+            return;
+        }
+
+        button.Visible = ActiveScreenContext.Instance.GetCurrentScreen() is
+            NMainMenu or NMultiplayerSubmenu;
     }
 
     private static void Open(Node screen)
