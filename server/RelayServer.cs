@@ -588,6 +588,7 @@ internal sealed class RelayServer
         JsonElement request,
         CancellationToken cancellationToken)
     {
+        ClientSession? leavingClient = null;
         if (RelayWire.TryParseToken(ReadString(request, "clientToken"), RelayWire.TokenBytes, out byte[] token))
         {
             string tokenText = RelayWire.TokenText(token);
@@ -596,6 +597,7 @@ internal sealed class RelayServer
             {
                 if (_clientsByToken.TryGetValue(tokenText, out ClientSession? client))
                 {
+                    leavingClient = client;
                     room = _roomsByToken.Values.FirstOrDefault(candidate => candidate.Clients.Contains(client));
                     if (room != null)
                     {
@@ -615,8 +617,18 @@ internal sealed class RelayServer
                 }
             }
 
-            if (room != null)
+            if (room != null && leavingClient != null)
             {
+                await BroadcastEventAsync(
+                    room,
+                    new JsonObject
+                    {
+                        ["event"] = "client_left",
+                        ["netId"] = leavingClient.NetId.ToString(),
+                        ["name"] = leavingClient.Name
+                    },
+                    cancellationToken,
+                    includeClients: false);
                 await BroadcastEventAsync(
                     room,
                     new JsonObject { ["event"] = "roster", ["players"] = BuildRoster(room) },
@@ -1095,8 +1107,16 @@ internal sealed class RelayServer
                 }
             }
         }
-        if (room != null)
+        if (room != null && client != null)
         {
+            _ = SendEventUdpSafeAsync(
+                room,
+                new JsonObject
+                {
+                    ["event"] = "client_left",
+                    ["netId"] = client.NetId.ToString(),
+                    ["name"] = client.Name
+                });
             _ = SendEventUdpSafeAsync(
                 room,
                 new JsonObject { ["event"] = "roster", ["players"] = BuildRoster(room) });
@@ -1339,12 +1359,13 @@ internal sealed class RelayServer
     private async Task BroadcastEventAsync(
         Room room,
         JsonObject eventNode,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool includeClients = true)
     {
         List<Task> sends = new();
         lock (_gate)
         {
-            QueueEventLocked(room, eventNode, sends);
+            QueueEventLocked(room, eventNode, sends, includeClients);
         }
         await Task.WhenAll(sends);
     }

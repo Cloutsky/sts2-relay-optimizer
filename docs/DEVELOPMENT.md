@@ -70,7 +70,7 @@ pwsh .\scripts\install-mod.ps1 `
 
 ### 4.1 补丁探针
 
-补丁探针直接加载真实游戏程序集和发布 DLL，检查 Harmony 能否定位目标方法。
+补丁探针直接加载真实游戏程序集和发布 DLL，检查 Harmony 能否定位联网入口、强制结束回合同步和断线恢复目标方法。
 
 ```powershell
 dotnet run --project .\tests\PatchProbe\PatchProbe.csproj -- `
@@ -81,7 +81,7 @@ dotnet run --project .\tests\PatchProbe\PatchProbe.csproj -- `
 预期输出应包含：
 
 ```text
-PASS: mod assembly loaded against sts2 <version>; target methods patched=<count>
+PASS: mod assembly loaded against sts2 <version>; target methods patched=<count>; forced-end-turn=True; end-turn-state=True
 ```
 
 游戏更新后，如果目标方法未找到、补丁数量异常或运行时报错，不得直接发布。
@@ -100,8 +100,11 @@ pwsh .\tests\RelaySmoke.ps1 -Port 39231
 - 存档槽位随房间返回
 - TCP/UDP 探针
 - 双向 UDP 数据转发
+- 强制结束回合和死亡自动结束回合均转为同步动作
 - 心跳丢失后的暂停
 - 心跳恢复后的解除暂停
+- 玩家 TCP 控制连接断开后的 UDP 关房通知
+- 已关闭房间的客户端恢复请求被明确拒绝
 - 房主关闭房间
 
 `RelaySmoke.ps1` 是协议级测试，不能替代两台真实游戏客户端的最终验收。

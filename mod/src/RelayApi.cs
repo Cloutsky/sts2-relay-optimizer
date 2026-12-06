@@ -29,6 +29,14 @@ internal sealed record RelayConnectionTestResult(
     int RoomCount,
     string Message);
 
+internal sealed class RelayServerRejectedException : IOException
+{
+    public RelayServerRejectedException(string message)
+        : base(message)
+    {
+    }
+}
+
 internal static class RelayRoomCatalog
 {
     private static readonly object Sync = new();
@@ -381,7 +389,7 @@ internal static class RelayApi
                              error.ValueKind == JsonValueKind.String
                 ? error.GetString() ?? "服务器拒绝请求"
                 : "服务器拒绝请求";
-            throw new IOException(message);
+            throw new RelayServerRejectedException(message);
         }
     }
 
@@ -433,6 +441,8 @@ internal sealed class RelayControlConnection : IAsyncDisposable
     }
 
     public event Action<JsonElement>? EventReceived;
+
+    public event Action<string>? ResumeRejected;
 
     public static async Task<(RelayControlConnection Connection, JsonElement Response)> EstablishAsync(
         string host,
@@ -603,6 +613,11 @@ internal sealed class RelayControlConnection : IAsyncDisposable
             }
             catch (OperationCanceledException)
             {
+                return false;
+            }
+            catch (RelayServerRejectedException error)
+            {
+                ResumeRejected?.Invoke(error.Message);
                 return false;
             }
             catch

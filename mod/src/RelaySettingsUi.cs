@@ -18,7 +18,8 @@ internal static class RelaySettingsUi
         {
             if (__instance.GetNodeOrNull<Button>(ButtonName) != null)
             {
-                UpdateButtonVisibility();
+                UpdateButtonVisibility(__instance);
+                ScheduleButtonVisibilityUpdate(__instance);
                 return;
             }
 
@@ -68,7 +69,18 @@ internal static class RelaySettingsUi
             }
             button.Connect(BaseButton.SignalName.Pressed, Callable.From(() => Open(__instance)));
             __instance.AddChild(button);
-            UpdateButtonVisibility();
+            UpdateButtonVisibility(__instance);
+            ScheduleButtonVisibilityUpdate(__instance);
+        }
+    }
+
+    [HarmonyPatch(typeof(NMainMenu), "OnSubmenuStackChanged")]
+    private static class SubmenuStackChangedPatch
+    {
+        private static void Postfix(NMainMenu __instance)
+        {
+            UpdateButtonVisibility(__instance);
+            ScheduleButtonVisibilityUpdate(__instance);
         }
     }
 
@@ -78,10 +90,11 @@ internal static class RelaySettingsUi
         private static void Postfix()
         {
             UpdateButtonVisibility();
+            ScheduleButtonVisibilityUpdate();
         }
     }
 
-    private static void UpdateButtonVisibility()
+    private static void UpdateButtonVisibility(NMainMenu? mainMenu = null)
     {
         NGame? game = NGame.Instance;
         if (game == null || !GodotObject.IsInstanceValid(game))
@@ -89,7 +102,7 @@ internal static class RelaySettingsUi
             return;
         }
 
-        NMainMenu? mainMenu = game.MainMenu;
+        mainMenu ??= game.MainMenu;
         if (mainMenu == null || !GodotObject.IsInstanceValid(mainMenu))
         {
             return;
@@ -103,6 +116,23 @@ internal static class RelaySettingsUi
 
         button.Visible = ActiveScreenContext.Instance.GetCurrentScreen() is
             NMainMenu or NMultiplayerSubmenu;
+    }
+
+    private static void ScheduleButtonVisibilityUpdate(NMainMenu? mainMenu = null)
+    {
+        try
+        {
+            Callable.From(() =>
+            {
+                if (mainMenu == null || GodotObject.IsInstanceValid(mainMenu))
+                {
+                    UpdateButtonVisibility(mainMenu);
+                }
+            }).CallDeferred();
+        }
+        catch
+        {
+        }
     }
 
     private static void Open(Node screen)

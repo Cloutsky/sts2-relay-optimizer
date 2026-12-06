@@ -46,9 +46,36 @@ try
     MethodInfo getAllPatchedMethods = harmonyLib.GetMethod(
         "GetAllPatchedMethods",
         BindingFlags.Static | BindingFlags.Public)!;
-    int count = ((System.Collections.IEnumerable)getAllPatchedMethods.Invoke(null, null)!).Cast<object>().Count();
-    Console.WriteLine($"PASS: mod assembly loaded against sts2 {game.GetName().Version}; target methods patched={count}");
-    return count > 0 ? 0 : 1;
+    MethodBase[] patchedMethods = ((System.Collections.IEnumerable)getAllPatchedMethods.Invoke(null, null)!)
+        .Cast<MethodBase>()
+        .ToArray();
+    Type playerCmdType = game.GetType(
+        "MegaCrit.Sts2.Core.Commands.PlayerCmd",
+        throwOnError: true)!;
+    Type combatManagerType = game.GetType(
+        "MegaCrit.Sts2.Core.Combat.CombatManager",
+        throwOnError: true)!;
+    bool forcedEndTurnPatched = patchedMethods.Any(method =>
+        method.DeclaringType == playerCmdType &&
+        method.Name == "EndTurn");
+    bool endTurnStatePatched =
+        patchedMethods.Any(method =>
+            method.DeclaringType == combatManagerType &&
+            method.Name == "SetReadyToEndTurn") &&
+        patchedMethods.Any(method =>
+            method.DeclaringType == combatManagerType &&
+            method.Name == "CanUnEndTurn");
+
+    Console.WriteLine(
+        $"PASS: mod assembly loaded against sts2 {game.GetName().Version}; " +
+        $"target methods patched={patchedMethods.Length}; " +
+        $"forced-end-turn={forcedEndTurnPatched}; " +
+        $"end-turn-state={endTurnStatePatched}");
+    return patchedMethods.Length > 0 &&
+        forcedEndTurnPatched &&
+        endTurnStatePatched
+        ? 0
+        : 1;
 }
 catch (Exception error)
 {

@@ -55,9 +55,21 @@ internal static class RelayPatches
                 return true;
             }
 
-            NetErrorInfo? error = __instance.StartENetHost(33771, maxClients);
-            __result = Task.FromResult(error);
+            __result = StartRelayHostAsync(__instance, maxClients);
             return false;
+        }
+
+        private static async Task<NetErrorInfo?> StartRelayHostAsync(
+            NetHostGameService netService,
+            int maxClients)
+        {
+            NetErrorInfo? error = netService.StartENetHost(33771, maxClients);
+            if (error.HasValue)
+            {
+                return error;
+            }
+            await RelayHostRuntime.WaitForStartupAsync();
+            return null;
         }
     }
 
@@ -73,7 +85,7 @@ internal static class RelayPatches
             {
                 return;
             }
-            RelayHostRuntime.Start(__instance, maxClients);
+            _ = RelayHostRuntime.Start(__instance, maxClients);
         }
     }
 
@@ -100,10 +112,15 @@ internal static class RelayPatches
                 return false;
             }
 
-            if (RelayNameDirectory.HasActiveSession &&
-                RelayNameDirectory.TryGet(playerId, out string name))
+            if (RelayNameDirectory.TryGet(playerId, out string name))
             {
                 __result = name;
+                return false;
+            }
+
+            if (RelaySteamNames.TryGet(playerId) is { } steamName)
+            {
+                __result = steamName;
                 return false;
             }
 

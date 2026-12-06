@@ -64,6 +64,7 @@ internal static class RelayJoinScreen
                 RelayConfig.ServerHost,
                 RelayConfig.ServerPort,
                 CancellationToken.None);
+            rooms = await ResolveSavedSlotNamesAsync(rooms, CancellationToken.None);
             rooms = RelayRoomCatalog.Replace(rooms);
         }
         catch (Exception error)
@@ -128,11 +129,13 @@ internal static class RelayJoinScreen
                 return;
             }
             ulong netId = selectedNetId.Value;
-            RelayNameDirectory.Register(netId, RelayConfig.EffectiveNickname);
+            string localName = RelaySteamNames.LocalNickname ??
+                RelayConfig.EffectiveNickname;
+            RelayNameDirectory.Register(netId, localName);
             RelayClientInitializer initializer = new(
                 room,
                 netId,
-                RelayConfig.EffectiveNickname);
+                localName);
             await screen.JoinGameAsync(initializer);
         }
         catch (Exception error)
@@ -183,7 +186,8 @@ internal static class RelayJoinScreen
             }
         }
 
-        string nickname = RelayConfig.EffectiveNickname;
+        string nickname = RelaySteamNames.LocalNickname ??
+            RelayConfig.EffectiveNickname;
         List<RelaySavedSlot> nameMatches = candidates
             .Where(slot => string.Equals(slot.Name, nickname, StringComparison.OrdinalIgnoreCase))
             .ToList();
@@ -201,11 +205,38 @@ internal static class RelayJoinScreen
 
         string available = string.Join(
             "\n",
-            candidates.Select(slot => $"· {slot.Name}（{slot.Character}，ID {slot.NetId}）"));
+            candidates.Select(slot => $"· {slot.Name}（{slot.Character}）"));
         RelayUi.ShowMessage(
             "没有匹配的存档槽位",
             $"当前昵称“{nickname}”没有对应的存档槽位。存档中的玩家：\n{available}");
         return null;
+    }
+
+    private static async Task<IReadOnlyList<RelayRoomInfo>> ResolveSavedSlotNamesAsync(
+        IReadOnlyList<RelayRoomInfo> rooms,
+        CancellationToken cancellationToken)
+    {
+        IReadOnlyDictionary<ulong, string> names = await RelaySteamNames.ResolveAsync(
+            rooms.SelectMany(room => room.SavedSlots).Select(slot => slot.NetId),
+            cancellationToken);
+        if (names.Count == 0)
+        {
+            return rooms;
+        }
+
+        return rooms.Select(room => room with
+        {
+            Players = room.Players
+                .Select(player => names.TryGetValue(player.NetId, out string? name)
+                    ? player with { Name = name }
+                    : player)
+                .ToList(),
+            SavedSlots = room.SavedSlots
+                .Select(slot => names.TryGetValue(slot.NetId, out string? name)
+                    ? slot with { Name = name }
+                    : slot)
+                .ToList()
+        }).ToList();
     }
 
     private static void RefreshNames(IEnumerable<RelayPlayerInfo> players)

@@ -18,6 +18,7 @@ internal static class RelaySaveSlots
 {
     private static readonly object Sync = new();
     private static IReadOnlyList<RelaySavedSlot> _pending = Array.Empty<RelaySavedSlot>();
+    private static long? _pendingStartTime;
     private static string? _ledgerPath;
 
     internal sealed class SaveLedger
@@ -39,8 +40,51 @@ internal static class RelaySaveSlots
         {
             IReadOnlyList<RelaySavedSlot> slots = _pending;
             _pending = Array.Empty<RelaySavedSlot>();
+            _pendingStartTime = null;
             return slots;
         }
+    }
+
+    public static async Task<IReadOnlyList<RelaySavedSlot>> ConsumePendingResolvedAsync(
+        CancellationToken cancellationToken)
+    {
+        IReadOnlyList<RelaySavedSlot> pending;
+        long? startTime;
+        lock (Sync)
+        {
+            pending = _pending;
+            startTime = _pendingStartTime;
+            _pending = Array.Empty<RelaySavedSlot>();
+            _pendingStartTime = null;
+        }
+        if (pending.Count == 0)
+        {
+            return pending;
+        }
+
+        IReadOnlyDictionary<ulong, string> steamNames =
+            await RelaySteamNames.ResolveAsync(
+                pending.Where(slot => !slot.IsHost).Select(slot => slot.NetId),
+                cancellationToken);
+        string? localSteamName = RelaySteamNames.LocalNickname;
+        List<RelaySavedSlot> resolved = new(pending.Count);
+        foreach (RelaySavedSlot slot in pending)
+        {
+            string name = slot.IsHost && !string.IsNullOrWhiteSpace(localSteamName)
+                ? localSteamName
+                : steamNames.TryGetValue(slot.NetId, out string? steamName)
+                    ? steamName
+                    : slot.Name;
+            RelaySavedSlot updated = slot with { Name = name };
+            resolved.Add(updated);
+            RelayNameDirectory.Register(updated.NetId, updated.Name);
+        }
+
+        if (startTime.HasValue)
+        {
+            Record(startTime.Value, resolved);
+        }
+        return resolved;
     }
 
     public static void PrepareHostSave(ref SerializableRun run)
@@ -78,13 +122,19 @@ internal static class RelaySaveSlots
         {
             bool isHost = player.NetId == host.NetId;
             string name = isHost
-                ? RelayConfig.EffectiveNickname
+                ? RelaySteamNames.LocalNickname ?? RelayConfig.EffectiveNickname
                 : ResolvePlayerName(player.NetId, ledgerNames);
-            slots.Add(new RelaySavedSlot(
+            RelaySavedSlot slot = new(
                 isHost ? 1 : player.NetId,
                 name,
                 player.CharacterId?.Entry ?? "UNKNOWN",
-                isHost));
+                isHost);
+            slots.Add(slot);
+            RelayNameDirectory.Register(slot.NetId, slot.Name);
+            if (!isHost)
+            {
+                RelaySteamNames.RequestInformation(player.NetId);
+            }
         }
 
         ulong oldHostId = host.NetId;
@@ -105,6 +155,7 @@ internal static class RelaySaveSlots
         lock (Sync)
         {
             _pending = slots;
+            _pendingStartTime = run.StartTime;
         }
         RelayNameDirectory.Register(1, RelayConfig.EffectiveNickname);
         Record(run.StartTime, slots);
@@ -192,6 +243,10 @@ internal static class RelaySaveSlots
 
     private static string ResolvePlayerName(ulong netId, IReadOnlyDictionary<ulong, string> ledger)
     {
+        if (RelaySteamNames.TryGet(netId) is { } cachedSteamName)
+        {
+            return cachedSteamName;
+        }
         if (ledger.TryGetValue(netId, out string? known) && !string.IsNullOrWhiteSpace(known))
         {
             return known;
@@ -212,11 +267,7 @@ internal static class RelaySaveSlots
         catch
         {
         }
-        string netIdText = netId.ToString(CultureInfo.InvariantCulture);
-        int suffixLength = Math.Min(6, netIdText.Length);
-        int length = netIdText.Length;
-        int suffixStart = length - suffixLength;
-        return $"玩家 {netIdText.Substring(suffixStart, length - suffixStart)}";
+        return "未知玩家";
     }
 
     private static SerializableRun RemapPlayerId(SerializableRun run, ulong oldId, ulong newId)

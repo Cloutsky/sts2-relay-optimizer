@@ -135,6 +135,7 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
     private int _disposed;
     private bool _sessionBegun;
     private static RelayHostRuntime? _active;
+    private static Task? _startupTask;
     private static readonly SemaphoreSlim LifecycleLock = new(1, 1);
 
     private RelayHostRuntime(
@@ -155,18 +156,23 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
 
     internal NetHostGameService NetService => _netService;
 
-    public static void Start(NetHostGameService netService, int maxPlayers)
+    public static Task Start(NetHostGameService netService, int maxPlayers)
     {
         if (!RelayConfig.IsUsable)
         {
-            return;
+            return Task.CompletedTask;
         }
 
         string host = RelayConfig.ServerHost;
         int port = RelayConfig.ServerPort;
         string nickname = RelayConfig.EffectiveNickname;
-        _ = StartAsync(netService, maxPlayers, host, port, nickname);
+        Task startup = StartAsync(netService, maxPlayers, host, port, nickname);
+        _startupTask = startup;
+        return startup;
     }
+
+    public static Task WaitForStartupAsync() =>
+        _startupTask ?? Task.CompletedTask;
 
     private static async Task StartAsync(
         NetHostGameService netService,
@@ -232,7 +238,8 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
 
     private async Task InitializeAsync(int maxPlayers)
     {
-        IReadOnlyList<RelaySavedSlot> savedSlots = RelaySaveSlots.ConsumePending();
+        IReadOnlyList<RelaySavedSlot> savedSlots =
+            await RelaySaveSlots.ConsumePendingResolvedAsync(_cts.Token);
         JsonObject create = new()
         {
             ["action"] = "create_room",
@@ -282,6 +289,7 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
         _sessionBegun = true;
         RelayNameDirectory.Register(1, _nickname);
         _control.EventReceived += HandleControlEvent;
+        _control.ResumeRejected += HandleResumeRejected;
         _netService.Disconnected += HandleDisconnected;
 
         byte[] register = RelayWire.HostRegister(_roomToken, _hostToken);
@@ -314,9 +322,19 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
                 break;
 
             case "client_expired":
-                ScheduleExpiredClientDisconnect(
+                ScheduleClientDisconnect(
                     RelayApi.ReadString(element, "netId"),
-                    RelayApi.ReadString(element, "name"));
+                    RelayApi.ReadString(element, "name"),
+                    NetError.Timeout,
+                    "超出重连宽限");
+                break;
+
+            case "client_left":
+                ScheduleClientDisconnect(
+                    RelayApi.ReadString(element, "netId"),
+                    RelayApi.ReadString(element, "name"),
+                    NetError.Quit,
+                    "已离开中转房间");
                 break;
 
             case "room_closed":
@@ -325,7 +343,30 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
         }
     }
 
-    private void ScheduleExpiredClientDisconnect(string netIdText, string name)
+    private void HandleResumeRejected(string message)
+    {
+        RelayLog.Warn($"房主控制会话已终止：{message}");
+        RelayNetworkPause.Reset();
+        try
+        {
+            Callable.From(() =>
+            {
+                if (_netService.IsConnected)
+                {
+                    _netService.Disconnect(NetError.HostAbandoned, now: true);
+                }
+            }).CallDeferred();
+        }
+        catch
+        {
+        }
+    }
+
+    private void ScheduleClientDisconnect(
+        string netIdText,
+        string name,
+        NetError reason,
+        string explanation)
     {
         if (!ulong.TryParse(netIdText, out ulong netId))
         {
@@ -341,14 +382,14 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
                 {
                     return;
                 }
-                RelayLog.Warn($"玩家 {name} 超出重连宽限，按原版逻辑移出房间。");
+                RelayLog.Info($"玩家 {name} {explanation}，按原版逻辑移出房间。");
                 try
                 {
-                    _netService.DisconnectClient(netId, NetError.Timeout);
+                    _netService.DisconnectClient(netId, reason);
                 }
                 catch (Exception error)
                 {
-                    RelayLog.Warn($"移除超时玩家失败：{error.Message}");
+                    RelayLog.Warn($"移除玩家失败：{error.Message}");
                 }
             }).CallDeferred();
         }
@@ -409,6 +450,10 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
                             alivePeer.Touch();
                         }
                         break;
+
+                    case RelayPacketType.ControlEvent:
+                        DispatchUdpControlEvent(packet.Payload);
+                        break;
                 }
             }
             catch (OperationCanceledException)
@@ -423,6 +468,22 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
             {
                 RelayLog.Warn($"房主中转接收失败：{error.Message}");
             }
+        }
+    }
+
+    private void DispatchUdpControlEvent(byte[] payload)
+    {
+        try
+        {
+            using JsonDocument document = JsonDocument.Parse(payload);
+            if (document.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                HandleControlEvent(document.RootElement.Clone());
+            }
+        }
+        catch (JsonException error)
+        {
+            RelayLog.Warn($"房主收到无效的中转控制事件：{error.Message}");
         }
     }
 
@@ -541,6 +602,10 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
         }
 
         _cts.Cancel();
+        if (_control != null)
+        {
+            _control.ResumeRejected -= HandleResumeRejected;
+        }
         _netService.Disconnected -= HandleDisconnected;
         RelayNetworkPause.Reset();
         foreach (RelayHostPeer peer in _peers.Values)
@@ -735,6 +800,8 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
     private INetClientGameService? _netService;
     private long _lastHeartbeatTicks;
     private bool _serverPaused;
+    private int _graceSeconds = 15;
+    private int _disconnectRequested;
     private int _disposed;
     private bool _sessionBegun;
     private static RelayClientRuntime? _active;
@@ -812,6 +879,10 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
                 cancellationToken);
 
         _control = control;
+        _graceSeconds = Math.Clamp(
+            RelayApi.ReadInt(response, "graceSeconds", _graceSeconds),
+            3,
+            120);
         if (!RelayWire.TryParseToken(
                 RelayApi.ReadString(response, "clientToken"),
                 RelayWire.TokenBytes,
@@ -824,6 +895,7 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
         _sessionBegun = true;
         RelayNameDirectory.Register(_netId, _nickname);
         _control.EventReceived += HandleControlEvent;
+        _control.ResumeRejected += HandleResumeRejected;
         Interlocked.Exchange(ref _lastHeartbeatTicks, DateTime.UtcNow.Ticks);
         _receiveTask = Task.Run(() => ReceiveServerLoopAsync(_cts.Token));
         _localProxyTask = Task.Run(() => LocalProxyLoopAsync(_cts.Token));
@@ -844,10 +916,22 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
 
     private void HandleConnectionFailed(NetErrorInfo info)
     {
-        // Mod/version mismatches fail during the game handshake, before the transport
-        // reports Disconnected. Release the server session immediately so retries can
-        // use the same NetId after the player changes their mods.
-        _ = DisposeAsync();
+        // Handshake failures happen before the transport reports Disconnected. Let the
+        // ENet disconnection packet drain through the local proxy first, then release
+        // the relay session; the server also tells the host to remove this NetId.
+        _ = DisposeAfterConnectionFailureAsync();
+    }
+
+    private async Task DisposeAfterConnectionFailureAsync()
+    {
+        try
+        {
+            await Task.Delay(350);
+        }
+        catch
+        {
+        }
+        await DisposeAsync();
     }
 
     private void HandleControlEvent(JsonElement element)
@@ -868,10 +952,15 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
                 break;
 
             case "room_closed":
-                RelayNetworkPause.Reset();
-                ScheduleGameDisconnect(NetError.HostAbandoned);
+                ScheduleTerminalDisconnect(NetError.HostAbandoned);
                 break;
         }
+    }
+
+    private void HandleResumeRejected(string message)
+    {
+        RelayLog.Warn($"玩家控制会话已终止：{message}");
+        ScheduleTerminalDisconnect(NetError.HostAbandoned);
     }
 
     private void ApplyRoster(JsonElement element)
@@ -912,6 +1001,16 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
         }
     }
 
+    private void ScheduleTerminalDisconnect(NetError reason)
+    {
+        if (Interlocked.Exchange(ref _disconnectRequested, 1) != 0)
+        {
+            return;
+        }
+        RelayNetworkPause.Reset();
+        ScheduleGameDisconnect(reason);
+    }
+
     private async Task ReceiveServerLoopAsync(CancellationToken cancellationToken)
     {
         while (!cancellationToken.IsCancellationRequested)
@@ -945,6 +1044,10 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
                         RelayNetworkPause.Set(false);
                     }
                 }
+                else if (packet.Type == RelayPacketType.ControlEvent)
+                {
+                    DispatchUdpControlEvent(packet.Payload);
+                }
             }
             catch (OperationCanceledException)
             {
@@ -958,6 +1061,22 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
             {
                 RelayLog.Warn($"玩家中转接收失败：{error.Message}");
             }
+        }
+    }
+
+    private void DispatchUdpControlEvent(byte[] payload)
+    {
+        try
+        {
+            using JsonDocument document = JsonDocument.Parse(payload);
+            if (document.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                HandleControlEvent(document.RootElement.Clone());
+            }
+        }
+        catch (JsonException error)
+        {
+            RelayLog.Warn($"玩家收到无效的中转控制事件：{error.Message}");
         }
     }
 
@@ -979,9 +1098,14 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
                 }
 
                 DateTime lastAck = new(Interlocked.Read(ref _lastHeartbeatTicks), DateTimeKind.Utc);
-                if ((DateTime.UtcNow - lastAck).TotalMilliseconds > 1500 && !_serverPaused)
+                double missingMilliseconds = (DateTime.UtcNow - lastAck).TotalMilliseconds;
+                if (missingMilliseconds > 1500 && !_serverPaused)
                 {
                     RelayNetworkPause.Set(true, "正在重连联机服务器");
+                }
+                if (missingMilliseconds > (_graceSeconds + 3) * 1000.0)
+                {
+                    ScheduleTerminalDisconnect(NetError.Timeout);
                 }
             }
             catch (OperationCanceledException)
@@ -1066,6 +1190,10 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
         {
             _netService.Disconnected -= HandleDisconnected;
             _netService.ConnectionFailed -= HandleConnectionFailed;
+        }
+        if (_control != null)
+        {
+            _control.ResumeRejected -= HandleResumeRejected;
         }
         RelayNetworkPause.Reset();
         _localProxy.Dispose();

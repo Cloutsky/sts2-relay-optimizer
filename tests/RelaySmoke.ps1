@@ -95,13 +95,33 @@ function Receive-PacketType($udp, [byte]$type, [int]$timeoutMs = 5000) {
     throw "Timed out waiting for relay packet type $type."
 }
 
+function Receive-ControlEventUntil($udp, [string]$eventName, [int]$timeoutMs = 5000) {
+    $deadline = [DateTime]::UtcNow.AddMilliseconds($timeoutMs)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $remaining = [Math]::Max(100, [int]($deadline - [DateTime]::UtcNow).TotalMilliseconds)
+        $packet = Receive-Packet $udp $remaining
+        if ($packet[8] -ne 22) {
+            continue
+        }
+        $message = [Text.Encoding]::UTF8.GetString(
+            $packet,
+            13,
+            $packet.Length - 13) | ConvertFrom-Json
+        if ($message.PSObject.Properties.Name -contains 'event' -and
+            $message.event -eq $eventName) {
+            return $message
+        }
+    }
+    throw "Timed out waiting for UDP control event $eventName."
+}
+
 try {
     $psi = [Diagnostics.ProcessStartInfo]::new()
-    if (Test-Path -LiteralPath $publishedServer) {
-        $psi.FileName = $publishedServer
-    } else {
+    if (Test-Path -LiteralPath $serverDll) {
         $psi.FileName = 'dotnet'
         $psi.ArgumentList.Add($serverDll)
+    } else {
+        $psi.FileName = $publishedServer
     }
     $psi.ArgumentList.Add('--port')
     $psi.ArgumentList.Add("$Port")
@@ -245,11 +265,69 @@ try {
         throw 'Server did not leave the paused state.'
     }
 
+    Write-Control $clientWriter @{
+        action = 'leave_room'
+        clientToken = $joined.clientToken
+    }
+    $left = Read-ControlUntil $clientReader 'leave_room'
+    if (-not $left.ok) { throw "Leave failed: $($left.error)" }
+
+    $clientLeft = Read-EventUntil $hostReader 'client_left'
+    if ($clientLeft.netId -ne '4242424242') {
+        throw "Unexpected leaving NetId: $($clientLeft.netId)."
+    }
+
+    $clientTcp.Dispose()
+
+    $rejoinTcp = [Net.Sockets.TcpClient]::new('127.0.0.1', $Port)
+    $rejoinReader = [IO.StreamReader]::new($rejoinTcp.GetStream())
+    $rejoinWriter = [IO.StreamWriter]::new($rejoinTcp.GetStream())
+    $rejoinWriter.NewLine = "`n"
+    Write-Control $rejoinWriter @{
+        action = 'join_room'
+        protocol = 1
+        roomId = $created.roomId
+        nickname = 'Smoke Client'
+        netId = '4242424242'
+        modVersion = '1.1.0'
+    }
+    $rejoined = Read-Control $rejoinReader
+    if (-not $rejoined.ok) {
+        throw "Immediate rejoin with the same NetId failed: $($rejoined.error)"
+    }
+
+    $rejoinUdp = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 0))
+    $rejoinToken = Decode-Token $rejoined.clientToken
+    $rejoinHeartbeat = Bytes-Type 6 $rejoinToken
+    $null = $rejoinUdp.Send($rejoinHeartbeat, $rejoinHeartbeat.Length, '127.0.0.1', $Port)
+    Start-Sleep -Milliseconds 100
+
     Write-Control $hostWriter @{ action = 'close_room'; hostToken = $created.hostToken }
     $closed = Read-ControlUntil $hostReader 'close_room'
     if (-not $closed.ok) { throw "Close failed: $($closed.error)" }
 
-    Write-Output 'PASS: room discovery, saved slots, TCP/UDP probe, relay traffic, pause/resume, and host close succeeded.'
+    $closeEvent = Receive-ControlEventUntil $rejoinUdp 'room_closed'
+    if ($closeEvent.reason -notmatch '房主') {
+        throw "Unexpected room-close reason: $($closeEvent.reason)."
+    }
+
+    $resumeTcp = [Net.Sockets.TcpClient]::new('127.0.0.1', $Port)
+    $resumeReader = [IO.StreamReader]::new($resumeTcp.GetStream())
+    $resumeWriter = [IO.StreamWriter]::new($resumeTcp.GetStream())
+    $resumeWriter.NewLine = "`n"
+    Write-Control $resumeWriter @{
+        action = 'resume_client'
+        protocol = 1
+        clientToken = $rejoined.clientToken
+    }
+    $resumeRejected = Read-Control $resumeReader
+    if ($resumeRejected.ok -or $resumeRejected.error -notmatch '房间已关闭') {
+        throw 'Closed client session was not rejected as terminal.'
+    }
+    $rejoinTcp.Dispose()
+    $resumeTcp.Dispose()
+
+    Write-Output 'PASS: room discovery, saved slots, TCP/UDP probe, relay traffic, host-side client removal, immediate same-NetId rejoin, pause/resume, UDP room-close fallback, terminal reconnect rejection, and host close succeeded.'
 }
 finally {
     if ($process -and -not $process.HasExited) {
