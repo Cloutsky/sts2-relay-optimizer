@@ -497,10 +497,57 @@ if ($ProtocolVersion -lt 0) {
     throw 'ProtocolVersion cannot be negative.'
 }
 
-$oldClientVersion = (Get-Content -LiteralPath $clientVersionPath -Raw).Trim()
-$oldServerVersion = (Get-Content -LiteralPath $serverVersionPath -Raw).Trim()
-$newClientVersion = if ($modChanged) { Increment-SemVer $oldClientVersion $ChangeType } else { $oldClientVersion }
-$newServerVersion = if ($serverChanged) { Increment-SemVer $oldServerVersion $ChangeType } else { $oldServerVersion }
+$workingClientVersion = (Get-Content -LiteralPath $clientVersionPath -Raw).Trim()
+$workingServerVersion = (Get-Content -LiteralPath $serverVersionPath -Raw).Trim()
+$oldClientVersion = $workingClientVersion
+$oldServerVersion = $workingServerVersion
+if (-not [string]::IsNullOrWhiteSpace($baseCommit)) {
+    $baseClientResult = Run-Git @(
+        'show',
+        "$baseCommit`:VERSION"
+    ) -AllowFailure
+    if ($baseClientResult.ExitCode -eq 0) {
+        $candidate = ($baseClientResult.Output | Select-Object -First 1).Trim()
+        if (-not [string]::IsNullOrWhiteSpace($candidate)) {
+            $oldClientVersion = $candidate
+        }
+    }
+    $baseServerResult = Run-Git @(
+        'show',
+        "$baseCommit`:SERVER_VERSION"
+    ) -AllowFailure
+    if ($baseServerResult.ExitCode -eq 0) {
+        $candidate = ($baseServerResult.Output | Select-Object -First 1).Trim()
+        if (-not [string]::IsNullOrWhiteSpace($candidate)) {
+            $oldServerVersion = $candidate
+        }
+    }
+}
+
+$newClientVersion = if ($modChanged) {
+    if ($workingClientVersion -ne $oldClientVersion) {
+        if ([version]$workingClientVersion -le [version]$oldClientVersion) {
+            throw "VERSION ($workingClientVersion) must be greater than the last released version ($oldClientVersion)."
+        }
+        $workingClientVersion
+    } else {
+        Increment-SemVer $workingClientVersion $ChangeType
+    }
+} else {
+    $oldClientVersion
+}
+$newServerVersion = if ($serverChanged) {
+    if ($workingServerVersion -ne $oldServerVersion) {
+        if ([version]$workingServerVersion -le [version]$oldServerVersion) {
+            throw "SERVER_VERSION ($workingServerVersion) must be greater than the last released version ($oldServerVersion)."
+        }
+        $workingServerVersion
+    } else {
+        Increment-SemVer $workingServerVersion $ChangeType
+    }
+} else {
+    $oldServerVersion
+}
 $typeLabel = if ($ChangeType -eq 'Feature') { '新增功能' } else { '缺陷修复' }
 
 $modVersionText = if ($modChanged) { "``$oldClientVersion`` -> ``$newClientVersion``" } else { "``$oldClientVersion``（未改变）" }

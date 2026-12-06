@@ -106,6 +106,14 @@ internal static class RelayPatches
             ulong playerId,
             ref string __result)
         {
+            if (RelaySaveIdentity.TryGetHistoryPlayerName(
+                    playerId,
+                    out string historyName))
+            {
+                __result = historyName;
+                return false;
+            }
+
             if (RelayRoomCatalog.TryGetDisplayName(playerId, out string roomName))
             {
                 __result = roomName;

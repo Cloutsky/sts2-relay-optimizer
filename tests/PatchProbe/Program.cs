@@ -55,6 +55,60 @@ try
     Type combatManagerType = game.GetType(
         "MegaCrit.Sts2.Core.Combat.CombatManager",
         throwOnError: true)!;
+    Type runManagerType = game.GetType(
+        "MegaCrit.Sts2.Core.Runs.RunManager",
+        throwOnError: true)!;
+    Type runLobbyType = game.GetType(
+        "MegaCrit.Sts2.Core.Multiplayer.Game.Lobby.RunLobby",
+        throwOnError: true)!;
+    Type joinScreenType = game.GetType(
+        "MegaCrit.Sts2.Core.Nodes.Screens.MainMenu.NJoinFriendScreen",
+        throwOnError: true)!;
+    Type mapSelectionType = game.GetType(
+        "MegaCrit.Sts2.Core.Multiplayer.Game.MapSelectionSynchronizer",
+        throwOnError: true)!;
+    Type peerInputType = game.GetType(
+        "MegaCrit.Sts2.Core.Multiplayer.Game.PeerInput.PeerInputSynchronizer",
+        throwOnError: true)!;
+    Type combatCardDbType = game.GetType(
+        "MegaCrit.Sts2.Core.GameActions.Multiplayer.NetCombatCardDb",
+        throwOnError: true)!;
+    Type combatStateType = game.GetType(
+        "MegaCrit.Sts2.Core.Combat.CombatState",
+        throwOnError: true)!;
+    Type checksumTrackerType = game.GetType(
+        "MegaCrit.Sts2.Core.Multiplayer.Game.ChecksumTracker",
+        throwOnError: true)!;
+    Type cardModelType = game.GetType(
+        "MegaCrit.Sts2.Core.Models.CardModel",
+        throwOnError: true)!;
+    Type playerType = game.GetType(
+        "MegaCrit.Sts2.Core.Entities.Players.Player",
+        throwOnError: true)!;
+    Type abstractRoomType = game.GetType(
+        "MegaCrit.Sts2.Core.Rooms.AbstractRoom",
+        throwOnError: true)!;
+    Type merchantSynchronizerType = game.GetType(
+        "MegaCrit.Sts2.Core.Multiplayer.Game.MerchantSynchronizer",
+        throwOnError: true)!;
+    Type restSiteSynchronizerType = game.GetType(
+        "MegaCrit.Sts2.Core.Multiplayer.Game.RestSiteSynchronizer",
+        throwOnError: true)!;
+    Type treasureSynchronizerType = game.GetType(
+        "MegaCrit.Sts2.Core.Multiplayer.Game.TreasureRoomRelicSynchronizer",
+        throwOnError: true)!;
+    Type progressSaveManagerType = game.GetType(
+        "MegaCrit.Sts2.Core.Saves.Managers.ProgressSaveManager",
+        throwOnError: true)!;
+    Type runHistoryUtilitiesType = game.GetType(
+        "MegaCrit.Sts2.Core.Runs.RunHistoryUtilities",
+        throwOnError: true)!;
+    Type runHistoryScreenType = game.GetType(
+        "MegaCrit.Sts2.Core.Nodes.Screens.RunHistoryScreen.NRunHistory",
+        throwOnError: true)!;
+    Type platformUtilType = game.GetType(
+        "MegaCrit.Sts2.Core.Platform.PlatformUtil",
+        throwOnError: true)!;
     bool forcedEndTurnPatched = patchedMethods.Any(method =>
         method.DeclaringType == playerCmdType &&
         method.Name == "EndTurn");
@@ -65,15 +119,308 @@ try
         patchedMethods.Any(method =>
             method.DeclaringType == combatManagerType &&
             method.Name == "CanUnEndTurn");
+    bool runningJoinPatched = patchedMethods.Any(method =>
+        method.DeclaringType == joinScreenType &&
+        method.Name == "JoinGameAsync");
+    bool rejoinSnapshotPatched = patchedMethods.Any(method =>
+        method.DeclaringType == runManagerType &&
+        method.Name == "GetRejoinMessage");
+    bool runLobbyRejoinPatched = patchedMethods.Any(method =>
+        method.DeclaringType == runLobbyType &&
+        method.Name == "HandleClientRejoinRequestMessage");
+    bool runInitializationPatched = patchedMethods.Any(method =>
+        method.DeclaringType == runManagerType &&
+        method.Name == "InitializeShared");
+    bool roomRestorePatched =
+        patchedMethods.Any(method =>
+            method.DeclaringType == abstractRoomType &&
+            method.Name == "FromSerializable") &&
+        patchedMethods.Any(method =>
+            method.DeclaringType == merchantSynchronizerType &&
+            method.Name == "OnMerchantEntered") &&
+        patchedMethods.Any(method =>
+            method.DeclaringType == restSiteSynchronizerType &&
+            method.Name == "BeginRestSite") &&
+        patchedMethods.Any(method =>
+            method.DeclaringType == treasureSynchronizerType &&
+            method.Name == "BeginRelicPicking");
+    bool recoveryStateSchema =
+        combatManagerType.GetField(
+            "_turnState",
+            BindingFlags.Instance | BindingFlags.NonPublic) != null &&
+        mapSelectionType.GetField(
+            "_votes",
+            BindingFlags.Instance | BindingFlags.NonPublic) != null &&
+        mapSelectionType.GetField(
+            "_acceptingVotesFromSource",
+            BindingFlags.Instance | BindingFlags.NonPublic) != null &&
+        peerInputType.GetField(
+            "_inputStates",
+            BindingFlags.Instance | BindingFlags.NonPublic) != null &&
+        peerInputType.GetMethod(
+            "HandlePeerInputMessage",
+            BindingFlags.Instance | BindingFlags.NonPublic) != null &&
+        mod.GetType(
+            "Sts2RelayOptimizer.RelayPeerInputSnapshotMessage",
+            throwOnError: false) != null;
+    bool combatCardIdSchema =
+        combatCardDbType.GetField(
+            "_nextId",
+            BindingFlags.Instance | BindingFlags.NonPublic) != null &&
+        combatCardDbType.GetField(
+            "_idToCard",
+            BindingFlags.Instance | BindingFlags.NonPublic) != null &&
+        combatCardDbType.GetField(
+            "_cardToId",
+            BindingFlags.Instance | BindingFlags.NonPublic) != null &&
+        combatCardDbType.GetMethod(
+            "StartCombat",
+            BindingFlags.Instance | BindingFlags.Public) != null &&
+        combatCardDbType.GetMethod(
+            "OnCombatEnded",
+            BindingFlags.Instance | BindingFlags.NonPublic) != null;
+    bool recoveryRuntimeSchema =
+        combatStateType.GetMethod(
+            "AddCard",
+            BindingFlags.Instance | BindingFlags.Public,
+            binder: null,
+            types: new[] { cardModelType, playerType },
+            modifiers: null) != null &&
+        checksumTrackerType.GetProperty("IsEnabled")?.CanWrite == true;
+    bool saveIdentityPatched =
+        patchedMethods.Any(method =>
+            method.DeclaringType == progressSaveManagerType &&
+            method.Name == "UpdateWithRunData") &&
+        patchedMethods.Any(method =>
+            method.DeclaringType == runHistoryUtilitiesType &&
+            method.Name == "CreateRunHistoryEntry") &&
+        patchedMethods.Any(method =>
+            method.DeclaringType == runHistoryScreenType &&
+            method.Name == "DisplayRun") &&
+        patchedMethods.Any(method =>
+            method.DeclaringType == platformUtilType &&
+            method.Name == "GetLocalPlayerId");
+
+    Type resumeMessageType = mod.GetType(
+        "Sts2RelayOptimizer.RelayRunResumeMessage",
+        throwOnError: true)!;
+    Type roomStateType = mod.GetType(
+        "Sts2RelayOptimizer.RelayRoomResumeState",
+        throwOnError: true)!;
+    Type readyMessageType = mod.GetType(
+        "Sts2RelayOptimizer.RelayRunResumeReadyMessage",
+        throwOnError: true)!;
+    bool resumeMessageSchema =
+        resumeMessageType.GetField("nextCombatCardId") != null &&
+        resumeMessageType.GetField("combatCardIds") != null &&
+        resumeMessageType.GetField("combatCardFingerprint") != null &&
+        resumeMessageType.GetField("room") != null &&
+        readyMessageType.GetField("roomStateFingerprint") != null;
+    bool roomStateSchema =
+        roomStateType.GetField("fingerprint") != null &&
+        roomStateType.GetField("eventPlayers") != null &&
+        roomStateType.GetField("restPlayers") != null &&
+        roomStateType.GetField("shopPlayers") != null &&
+        roomStateType.GetField("treasureRelics") != null &&
+        roomStateType.GetField("treasureVotes") != null;
+    Type saveIdentityType = mod.GetType(
+        "Sts2RelayOptimizer.RelaySaveIdentity",
+        throwOnError: true)!;
+    System.Text.Json.Nodes.JsonNode identityJson =
+        System.Text.Json.Nodes.JsonNode.Parse(
+            """
+            {
+              "players": [
+                { "net_id": 1 },
+                { "net_id": 2463202948092868773 }
+              ],
+              "map_point_history": [
+                { "playerId": 1 },
+                { "player_id": 2463202948092868773 }
+              ]
+            }
+            """)!;
+    MethodInfo remapIdentityIds = saveIdentityType.GetMethod(
+        "RemapPlayerIds",
+        BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)!;
+    System.Text.Json.Nodes.JsonNode remappedIdentity =
+        (System.Text.Json.Nodes.JsonNode)remapIdentityIds.Invoke(
+            null,
+            new object[]
+            {
+                identityJson,
+                new Dictionary<ulong, ulong>
+                {
+                    [1] = 2463202948092868773,
+                    [2463202948092868773] = 1
+                },
+                true
+            })!;
+    MethodInfo selectLocalIdentity = saveIdentityType.GetMethod(
+        "TrySelectLocalPlayerId",
+        BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)!;
+    object?[] identitySelectionArguments =
+    {
+        new ulong[] { 1, 123, 456 },
+        123UL,
+        456UL,
+        789UL,
+        null,
+        0UL
+    };
+    bool identitySelection = (bool)selectLocalIdentity.Invoke(
+        null,
+        identitySelectionArguments)!;
+    object?[] rememberedIdentityArguments =
+    {
+        new ulong[] { 1, 123, 456 },
+        999UL,
+        456UL,
+        789UL,
+        null,
+        0UL
+    };
+    bool rememberedIdentitySelection = (bool)selectLocalIdentity.Invoke(
+        null,
+        rememberedIdentityArguments)!;
+    MethodInfo mapHistoryNames = saveIdentityType.GetMethod(
+        "MapHistoryNames",
+        BindingFlags.Static | BindingFlags.NonPublic)!;
+    IReadOnlyDictionary<ulong, string> mappedHistoryNames =
+        (IReadOnlyDictionary<ulong, string>)mapHistoryNames.Invoke(
+            null,
+            new object[]
+            {
+                456UL,
+                true,
+                new Dictionary<ulong, string>
+                {
+                    [1] = "Host",
+                    [456] = "Client"
+                }
+            })!;
+    System.Text.Json.Nodes.JsonArray remappedPlayers =
+        remappedIdentity["players"]!.AsArray();
+    System.Text.Json.Nodes.JsonArray remappedMapHistory =
+        remappedIdentity["map_point_history"]!.AsArray();
+    bool saveIdentitySchema =
+        identitySelection &&
+        (ulong)identitySelectionArguments[5]! == 123 &&
+        rememberedIdentitySelection &&
+        (ulong)rememberedIdentityArguments[5]! == 456 &&
+        mappedHistoryNames[1] == "Client" &&
+        mappedHistoryNames[456] == "Host" &&
+        remappedPlayers[0]!["net_id"]!.GetValue<ulong>() ==
+            2463202948092868773UL &&
+        remappedPlayers[1]!["net_id"]!.GetValue<ulong>() == 1UL &&
+        remappedMapHistory[0]!["playerId"]!.GetValue<ulong>() ==
+            2463202948092868773UL &&
+        remappedMapHistory[1]!["player_id"]!.GetValue<ulong>() == 1UL;
+    Type combatCardIdStateType = mod.GetType(
+        "Sts2RelayOptimizer.RelayCombatCardIdState",
+        throwOnError: true)!;
+    object cardIdState = Activator.CreateInstance(combatCardIdStateType)!;
+    combatCardIdStateType.GetField("playerId")!.SetValue(cardIdState, 123ul);
+    combatCardIdStateType.GetField("pileType")!.SetValue(cardIdState, 2);
+    combatCardIdStateType.GetField("cardIndex")!.SetValue(cardIdState, 3);
+    combatCardIdStateType.GetField("cardId")!.SetValue(cardIdState, 4u);
+    Type cardIdListType = typeof(List<>).MakeGenericType(
+        combatCardIdStateType);
+    System.Collections.IList cardIdList =
+        (System.Collections.IList)Activator.CreateInstance(cardIdListType)!;
+    cardIdList.Add(cardIdState);
+    Type packetWriterType = game.GetType(
+        "MegaCrit.Sts2.Core.Multiplayer.Serialization.PacketWriter",
+        throwOnError: true)!;
+    Type packetReaderType = game.GetType(
+        "MegaCrit.Sts2.Core.Multiplayer.Serialization.PacketReader",
+        throwOnError: true)!;
+    object resumeMessage = Activator.CreateInstance(resumeMessageType)!;
+    resumeMessageType.GetField("nextCombatCardId")!.SetValue(
+        resumeMessage,
+        5u);
+    resumeMessageType.GetField("combatCardIds")!.SetValue(
+        resumeMessage,
+        cardIdList);
+    resumeMessageType.GetField("combatCardFingerprint")!.SetValue(
+        resumeMessage,
+        "card-fingerprint");
+    object roomState = Activator.CreateInstance(roomStateType)!;
+    roomStateType.GetField("fingerprint")!.SetValue(
+        roomState,
+        "room-fingerprint");
+    roomStateType.GetField("roomType")!.SetValue(
+        roomState,
+        Enum.Parse(
+            game.GetType(
+                "MegaCrit.Sts2.Core.Rooms.RoomType",
+                throwOnError: true)!,
+            "Shop"));
+    resumeMessageType.GetField("room")!.SetValue(resumeMessage, roomState);
+    object writer = Activator.CreateInstance(packetWriterType)!;
+    resumeMessageType.GetMethod("Serialize")!.Invoke(resumeMessage, new[] { writer });
+    byte[] packetBuffer = (byte[])packetWriterType.GetProperty("Buffer")!.GetValue(writer)!;
+    int packetLength = (int)packetWriterType.GetProperty("BytePosition")!.GetValue(writer)!;
+    object reader = Activator.CreateInstance(packetReaderType)!;
+    packetReaderType.GetMethod("Reset")!.Invoke(reader, new object[] { packetBuffer[..packetLength] });
+    object deserialized = Activator.CreateInstance(resumeMessageType)!;
+    resumeMessageType.GetMethod("Deserialize")!.Invoke(deserialized, new[] { reader });
+    object[] restoredCardIds = ((System.Collections.IEnumerable)resumeMessageType
+        .GetField("combatCardIds")!.GetValue(deserialized)!)
+        .Cast<object>()
+        .ToArray();
+    object restoredCardId = restoredCardIds.Single();
+    bool resumeRoundTrip =
+        (uint)resumeMessageType.GetField("nextCombatCardId")!
+            .GetValue(deserialized)! == 5u &&
+        (string)resumeMessageType.GetField("combatCardFingerprint")!
+            .GetValue(deserialized)! == "card-fingerprint" &&
+        (ulong)combatCardIdStateType.GetField("playerId")!
+            .GetValue(restoredCardId)! == 123ul &&
+        (int)combatCardIdStateType.GetField("pileType")!
+            .GetValue(restoredCardId)! == 2 &&
+        (int)combatCardIdStateType.GetField("cardIndex")!
+            .GetValue(restoredCardId)! == 3 &&
+        (uint)combatCardIdStateType.GetField("cardId")!
+            .GetValue(restoredCardId)! == 4u &&
+        (string)roomStateType.GetField("fingerprint")!
+            .GetValue(
+                resumeMessageType.GetField("room")!
+                    .GetValue(deserialized))! == "room-fingerprint";
 
     Console.WriteLine(
         $"PASS: mod assembly loaded against sts2 {game.GetName().Version}; " +
         $"target methods patched={patchedMethods.Length}; " +
         $"forced-end-turn={forcedEndTurnPatched}; " +
-        $"end-turn-state={endTurnStatePatched}");
+        $"end-turn-state={endTurnStatePatched}; " +
+        $"running-join={runningJoinPatched}; " +
+        $"rejoin-snapshot={rejoinSnapshotPatched}; " +
+        $"run-lobby-rejoin={runLobbyRejoinPatched}; " +
+        $"run-init={runInitializationPatched}; " +
+        $"room-restore={roomRestorePatched}; " +
+        $"recovery-state-schema={recoveryStateSchema}; " +
+        $"recovery-runtime-schema={recoveryRuntimeSchema}; " +
+        $"save-identity-patched={saveIdentityPatched}; " +
+        $"save-identity-schema={saveIdentitySchema}; " +
+        $"combat-card-id-schema={combatCardIdSchema}; " +
+        $"room-state-schema={roomStateSchema}; " +
+        $"resume-message={resumeMessageSchema && resumeRoundTrip}");
     return patchedMethods.Length > 0 &&
         forcedEndTurnPatched &&
-        endTurnStatePatched
+        endTurnStatePatched &&
+        runningJoinPatched &&
+        rejoinSnapshotPatched &&
+        runLobbyRejoinPatched &&
+        runInitializationPatched &&
+        roomRestorePatched &&
+        recoveryStateSchema &&
+        recoveryRuntimeSchema &&
+        saveIdentityPatched &&
+        saveIdentitySchema &&
+        combatCardIdSchema &&
+        roomStateSchema &&
+        resumeMessageSchema &&
+        resumeRoundTrip
         ? 0
         : 1;
 }

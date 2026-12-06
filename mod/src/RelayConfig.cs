@@ -10,6 +10,7 @@ namespace Sts2RelayOptimizer;
 internal sealed class RelayConfigData
 {
     public bool Enabled { get; set; }
+    public bool ReconnectEnabled { get; set; }
     public string ServerHost { get; set; } = string.Empty;
     public int ServerPort { get; set; } = 39000;
     public string Nickname { get; set; } = string.Empty;
@@ -48,6 +49,17 @@ internal static class RelayConfig
                         out _,
                         out _,
                         out _);
+            }
+        }
+    }
+
+    public static bool ReconnectEnabled
+    {
+        get
+        {
+            lock (Sync)
+            {
+                return _data.ReconnectEnabled;
             }
         }
     }
@@ -151,6 +163,7 @@ internal static class RelayConfig
 
     public static void Save(
         bool enabled,
+        bool reconnectEnabled,
         string serverHost,
         int serverPort,
         string nickname)
@@ -158,6 +171,7 @@ internal static class RelayConfig
         lock (Sync)
         {
             _data.Enabled = enabled;
+            _data.ReconnectEnabled = reconnectEnabled;
             if (TryNormalizeEndpoint(
                     serverHost,
                     Math.Clamp(serverPort, 1, 65535),
@@ -192,6 +206,19 @@ internal static class RelayConfig
             }
 
             return ulong.Parse(_data.ClientNetId, CultureInfo.InvariantCulture);
+        }
+    }
+
+    public static bool TryGetClientNetId(out ulong netId)
+    {
+        lock (Sync)
+        {
+            return ulong.TryParse(
+                    _data.ClientNetId,
+                    NumberStyles.None,
+                    CultureInfo.InvariantCulture,
+                    out netId) &&
+                netId > 1;
         }
     }
 

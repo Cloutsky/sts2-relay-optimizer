@@ -7,6 +7,7 @@ internal sealed class ServerConfigData
     public int ListenPort { get; set; } = 39000;
     public string BindAddress { get; set; } = "0.0.0.0";
     public int GraceSeconds { get; set; } = 30;
+    public int RejoinReservationSeconds { get; set; } = 900;
     public int DegradedAfterMilliseconds { get; set; } = 1500;
     public int MaxRooms { get; set; } = 512;
 }
@@ -50,6 +51,7 @@ internal static class ServerConfig
 
         data.ListenPort = Math.Clamp(data.ListenPort, 1, 65535);
         data.GraceSeconds = Math.Clamp(data.GraceSeconds, 5, 300);
+        data.RejoinReservationSeconds = Math.Clamp(data.RejoinReservationSeconds, 60, 7200);
         data.DegradedAfterMilliseconds = Math.Clamp(data.DegradedAfterMilliseconds, 500, 5000);
         data.MaxRooms = Math.Clamp(data.MaxRooms, 1, 4096);
         if (string.IsNullOrWhiteSpace(data.BindAddress))

@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -9,6 +10,8 @@ namespace Sts2RelayServer;
 
 internal sealed class RelayServer
 {
+    private const int ProtocolVersion = 2;
+
     private sealed class Room
     {
         public required string RoomId { get; init; }
@@ -31,9 +34,18 @@ internal sealed class RelayServer
         public bool StateEventPending { get; set; }
         public uint NextClientId { get; set; } = 1;
         public List<ClientSession> Clients { get; } = new();
+        public List<RejoinReservation> RejoinReservations { get; } = new();
     }
 
     private sealed record SavedSlot(ulong NetId, string Name, string Character, bool IsHost);
+
+    private sealed class RejoinReservation
+    {
+        public required ulong NetId { get; init; }
+        public required string Name { get; init; }
+        public required byte[] TokenHash { get; init; }
+        public DateTime ExpiresAt { get; set; }
+    }
 
     private sealed class ClientSession
     {
@@ -41,6 +53,7 @@ internal sealed class RelayServer
         public required byte[] Token { get; init; }
         public required ulong NetId { get; init; }
         public required string Name { get; init; }
+        public required byte[] RejoinTokenHash { get; init; }
         public required DateTime JoinedAt { get; init; }
         public DateTime LastSeen { get; set; }
         public IPEndPoint? Endpoint { get; set; }
@@ -113,6 +126,14 @@ internal sealed class RelayServer
         }
 
         _udp = new UdpClient(new IPEndPoint(bindAddress, config.ListenPort));
+        if (OperatingSystem.IsWindows())
+        {
+            // Windows otherwise reports ICMP port-unreachable replies as
+            // WSAECONNRESET on subsequent UDP receives. That turns a normal
+            // disconnected endpoint into a tight stream of failed receives.
+            const int sioUdpConnReset = unchecked((int)0x9800000C);
+            _udp.Client.IOControl(sioUdpConnReset, new byte[4], null);
+        }
         _tcp = new TcpListener(bindAddress, config.ListenPort);
         _tcp.Server.NoDelay = true;
     }
@@ -126,6 +147,7 @@ internal sealed class RelayServer
         Console.WriteLine($"联机优化服务器已启动：TCP + UDP {_config.BindAddress}:{_config.ListenPort}");
         Console.WriteLine($"连接变差阈值：{_config.DegradedAfterMilliseconds} ms");
         Console.WriteLine($"断线宽限时间：{_config.GraceSeconds} 秒");
+        Console.WriteLine($"重连席位保留：{_config.RejoinReservationSeconds} 秒");
         Console.WriteLine("按 Ctrl+C 停止。");
 
         Task tcpTask = AcceptTcpLoopAsync(_cts.Token);
@@ -264,8 +286,8 @@ internal sealed class RelayServer
                     {
                         ["ok"] = true,
                         ["action"] = action,
-                        ["protocol"] = 1,
-                        ["rooms"] = BuildRoomList()
+                        ["protocol"] = ProtocolVersion,
+                        ["rooms"] = BuildRoomList(request)
                     },
                     cancellationToken);
                 return false;
@@ -293,7 +315,7 @@ internal sealed class RelayServer
 
             case "ping":
                 await control.SendAsync(
-                    new JsonObject { ["ok"] = true, ["action"] = "ping", ["protocol"] = 1 },
+                    new JsonObject { ["ok"] = true, ["action"] = "ping", ["protocol"] = ProtocolVersion },
                     cancellationToken);
                 return true;
 
@@ -309,7 +331,7 @@ internal sealed class RelayServer
         CancellationToken cancellationToken)
     {
         int protocol = ReadInt(request, "protocol", 0);
-        if (protocol != 1)
+        if (protocol != ProtocolVersion)
         {
             await SendErrorAsync(control, "模组连接协议不一致，请所有玩家更新到同一版本", cancellationToken);
             return false;
@@ -374,7 +396,7 @@ internal sealed class RelayServer
             {
                 ["ok"] = true,
                 ["action"] = "create_room",
-                ["protocol"] = 1,
+                ["protocol"] = ProtocolVersion,
                 ["roomId"] = room.RoomId,
                 ["hostToken"] = RelayWire.TokenText(room.HostToken),
                 ["roomName"] = room.RoomName,
@@ -391,7 +413,7 @@ internal sealed class RelayServer
         CancellationToken cancellationToken)
     {
         int protocol = ReadInt(request, "protocol", 0);
-        if (protocol != 1)
+        if (protocol != ProtocolVersion)
         {
             await SendErrorAsync(control, "模组连接协议不一致，请所有玩家更新到同一版本", cancellationToken);
             return false;
@@ -407,36 +429,69 @@ internal sealed class RelayServer
         }
 
         ClientSession? client;
+        ClientSession? replacedClient = null;
         Room? joinedRoom;
+        string? rejoinTokenText = null;
+        string failureCode = "join_failed";
+        string failureMessage = "房间已关闭、已开始、已满或房主当前离线";
         lock (_gate)
         {
             _roomsByToken.TryGetValue(roomId, out joinedRoom);
             if (joinedRoom == null)
             {
-                client = null;
-            }
-            else if (joinedRoom.Started)
-            {
+                failureCode = "room_closed";
                 client = null;
             }
             else if (joinedRoom.HostEndpoint == null)
             {
+                failureCode = "host_offline";
                 client = null;
             }
             else if (!string.Equals(joinedRoom.ModVersion, modVersion, StringComparison.Ordinal))
             {
-                client = null;
-            }
-            else if (joinedRoom.Clients.Count + 1 >= joinedRoom.MaxPlayers)
-            {
-                client = null;
-            }
-            else if (joinedRoom.Clients.Any(existing => existing.NetId == netId))
-            {
+                failureCode = "version_mismatch";
+                failureMessage = "房主与当前模组版本不一致";
                 client = null;
             }
             else
             {
+                string rejoinTokenValue = ReadString(request, "rejoinToken");
+                bool authorizedRejoin = TryAuthorizeRejoinLocked(
+                    joinedRoom,
+                    netId,
+                    rejoinTokenValue,
+                    out RejoinReservation? reservation);
+                bool canJoinNewSeat = !joinedRoom.Started &&
+                    joinedRoom.Clients.Count + 1 < joinedRoom.MaxPlayers;
+                if (!authorizedRejoin && !canJoinNewSeat)
+                {
+                    failureCode = joinedRoom.Started
+                        ? "rejoin_denied"
+                        : "room_full";
+                    failureMessage = joinedRoom.Started
+                        ? "进行中的房间需要有效的重连凭证"
+                        : "房间已满";
+                    client = null;
+                    joinedRoom = null;
+                    goto JoinCompleted;
+                }
+
+                replacedClient = joinedRoom.Clients.FirstOrDefault(existing => existing.NetId == netId);
+                if (replacedClient != null && !authorizedRejoin)
+                {
+                    failureCode = "rejoin_denied";
+                    failureMessage = "该玩家槽位正在使用中";
+                    client = null;
+                    joinedRoom = null;
+                    goto JoinCompleted;
+                }
+                if (replacedClient != null)
+                {
+                    joinedRoom.Clients.Remove(replacedClient);
+                    _clientsByToken.Remove(RelayWire.TokenText(replacedClient.Token));
+                }
+
+                (string newRejoinToken, byte[] rejoinHash) = NewRejoinCredential();
                 byte[] token = RelayWire.NewToken(RelayWire.TokenBytes);
                 client = new ClientSession
                 {
@@ -444,19 +499,45 @@ internal sealed class RelayServer
                     Token = token,
                     NetId = netId,
                     Name = nickname,
+                    RejoinTokenHash = rejoinHash,
                     JoinedAt = DateTime.UtcNow,
                     LastSeen = DateTime.UtcNow,
                     Control = control
                 };
                 joinedRoom.Clients.Add(client);
                 _clientsByToken[RelayWire.TokenText(token)] = client;
+                UpdateRejoinReservationLocked(joinedRoom, client, newRejoinToken, rejoinHash);
+                rejoinTokenText = newRejoinToken;
             }
         }
 
+    JoinCompleted:
         if (client == null || joinedRoom == null)
         {
-            await SendErrorAsync(control, "房间已关闭、已开始、已满或房主当前离线", cancellationToken);
+            await SendErrorAsync(
+                control,
+                failureMessage,
+                cancellationToken,
+                failureCode);
             return false;
+        }
+
+        if (replacedClient != null)
+        {
+            if (replacedClient.Control != null)
+            {
+                await replacedClient.Control.DisposeAsync();
+            }
+            await BroadcastEventAsync(
+                joinedRoom,
+                new JsonObject
+                {
+                    ["event"] = "client_rejoining",
+                    ["netId"] = replacedClient.NetId.ToString(),
+                    ["name"] = replacedClient.Name
+                },
+                cancellationToken,
+                includeClients: false);
         }
 
         Console.WriteLine($"玩家加入：{client.Name} -> {joinedRoom.RoomName} ({joinedRoom.RoomId})");
@@ -465,12 +546,15 @@ internal sealed class RelayServer
             {
                 ["ok"] = true,
                 ["action"] = "join_room",
-                ["protocol"] = 1,
+                ["protocol"] = ProtocolVersion,
                 ["clientToken"] = RelayWire.TokenText(client.Token),
                 ["roomId"] = joinedRoom.RoomId,
                 ["roomName"] = joinedRoom.RoomName,
                 ["hostName"] = joinedRoom.HostName,
-                ["graceSeconds"] = _config.GraceSeconds
+                ["graceSeconds"] = _config.GraceSeconds,
+                ["rejoinToken"] = rejoinTokenText,
+                ["rejoinReservationSeconds"] = _config.RejoinReservationSeconds,
+                ["rejoinDelayMilliseconds"] = replacedClient == null ? 0 : 750
             },
             cancellationToken);
         await SendRosterAsync(joinedRoom, cancellationToken);
@@ -506,7 +590,7 @@ internal sealed class RelayServer
         }
 
         await control.SendAsync(
-            new JsonObject { ["ok"] = true, ["action"] = "resume_host", ["protocol"] = 1 },
+            new JsonObject { ["ok"] = true, ["action"] = "resume_host", ["protocol"] = ProtocolVersion },
             cancellationToken);
         await SendRosterAsync(room, cancellationToken);
         await SendNetworkStateAsync(room, cancellationToken);
@@ -531,9 +615,16 @@ internal sealed class RelayServer
             else
             {
                 client.Control = control;
-                client.LastSeen = DateTime.UtcNow;
                 room = _roomsByToken.Values.FirstOrDefault(
                     candidate => candidate.Clients.Contains(client));
+                if (room != null)
+                {
+                    TouchRejoinReservationLocked(room, client);
+                }
+                else
+                {
+                    client.LastSeen = DateTime.UtcNow;
+                }
             }
         }
 
@@ -544,7 +635,7 @@ internal sealed class RelayServer
         }
 
         await control.SendAsync(
-            new JsonObject { ["ok"] = true, ["action"] = "resume_client", ["protocol"] = 1 },
+            new JsonObject { ["ok"] = true, ["action"] = "resume_client", ["protocol"] = ProtocolVersion },
             cancellationToken);
         await SendRosterAsync(room, cancellationToken);
         await SendNetworkStateAsync(room, cancellationToken);
@@ -589,6 +680,8 @@ internal sealed class RelayServer
         CancellationToken cancellationToken)
     {
         ClientSession? leavingClient = null;
+        RejoinReservation? reservation = null;
+        bool revokeRejoin = ReadBool(request, "revokeRejoin");
         if (RelayWire.TryParseToken(ReadString(request, "clientToken"), RelayWire.TokenBytes, out byte[] token))
         {
             string tokenText = RelayWire.TokenText(token);
@@ -602,6 +695,18 @@ internal sealed class RelayServer
                     if (room != null)
                     {
                         room.Clients.Remove(client);
+                        reservation = room.RejoinReservations.FirstOrDefault(
+                            candidate => candidate.NetId == client.NetId);
+                        if (revokeRejoin)
+                        {
+                            room.RejoinReservations.RemoveAll(
+                                candidate => candidate.NetId == client.NetId);
+                        }
+                        else if (reservation != null)
+                        {
+                            reservation.ExpiresAt = DateTime.UtcNow.AddSeconds(
+                                _config.RejoinReservationSeconds);
+                        }
                         RecalculatePauseLocked(room);
                     }
                     else
@@ -687,6 +792,13 @@ internal sealed class RelayServer
             catch (ObjectDisposedException)
             {
                 break;
+            }
+            catch (SocketException error) when (
+                error.SocketErrorCode is SocketError.ConnectionReset or
+                    SocketError.ConnectionRefused)
+            {
+                await Task.Delay(20, cancellationToken);
+                continue;
             }
             catch (Exception error)
             {
@@ -775,7 +887,7 @@ internal sealed class RelayServer
                         if (room != null)
                         {
                             client.Endpoint = remote;
-                            client.LastSeen = DateTime.UtcNow;
+                            TouchRejoinReservationLocked(room, client);
                             RecalculatePauseLocked(room);
                         }
                     }
@@ -821,7 +933,10 @@ internal sealed class RelayServer
 
                 if (room != null && client != null && clientEndpoint != null)
                 {
-                    client.LastSeen = DateTime.UtcNow;
+                    lock (_gate)
+                    {
+                        TouchRejoinReservationLocked(room, client);
+                    }
                     byte[] outgoing = RelayWire.ServerClientData(client.Token, packet.Payload);
                     await _udp.SendAsync(outgoing, clientEndpoint, cancellationToken);
                 }
@@ -867,7 +982,7 @@ internal sealed class RelayServer
                     {
                         ["ok"] = true,
                         ["action"] = action,
-                        ["protocol"] = 1,
+                        ["protocol"] = ProtocolVersion,
                         ["rooms"] = BuildRoomList()
                     },
                     "create_room" => CreateRoomUdp(request, remote),
@@ -902,13 +1017,13 @@ internal sealed class RelayServer
     {
         ["ok"] = true,
         ["action"] = "ping",
-        ["protocol"] = 1,
+        ["protocol"] = ProtocolVersion,
         ["transport"] = "udp"
     };
 
     private JsonObject CreateRoomUdp(JsonElement request, IPEndPoint remote)
     {
-        if (ReadInt(request, "protocol", 0) != 1)
+        if (ReadInt(request, "protocol", 0) != ProtocolVersion)
         {
             return new JsonObject { ["ok"] = false, ["error"] = "模组连接协议不一致" };
         }
@@ -961,7 +1076,7 @@ internal sealed class RelayServer
         {
             ["ok"] = true,
             ["action"] = "create_room",
-            ["protocol"] = 1,
+            ["protocol"] = ProtocolVersion,
             ["roomId"] = room.RoomId,
             ["hostToken"] = RelayWire.TokenText(room.HostToken),
             ["roomName"] = room.RoomName,
@@ -971,7 +1086,7 @@ internal sealed class RelayServer
 
     private JsonObject JoinRoomUdp(JsonElement request, IPEndPoint remote)
     {
-        if (ReadInt(request, "protocol", 0) != 1)
+        if (ReadInt(request, "protocol", 0) != ProtocolVersion)
         {
             return new JsonObject { ["ok"] = false, ["error"] = "模组连接协议不一致" };
         }
@@ -985,6 +1100,7 @@ internal sealed class RelayServer
         string nickname = SanitizeName(ReadString(request, "nickname"));
         Room? room;
         ClientSession? client = null;
+        string? rejoinTokenText = null;
         lock (_gate)
         {
             _roomsByToken.TryGetValue(roomId, out room);
@@ -995,6 +1111,7 @@ internal sealed class RelayServer
                 room.Clients.Count + 1 < room.MaxPlayers &&
                 room.Clients.All(existing => existing.NetId != netId))
             {
+                (string newRejoinToken, byte[] rejoinHash) = NewRejoinCredential();
                 byte[] token = RelayWire.NewToken(RelayWire.TokenBytes);
                 client = new ClientSession
                 {
@@ -1002,12 +1119,15 @@ internal sealed class RelayServer
                     Token = token,
                     NetId = netId,
                     Name = nickname,
+                    RejoinTokenHash = rejoinHash,
                     JoinedAt = DateTime.UtcNow,
                     LastSeen = DateTime.UtcNow,
                     Endpoint = remote
                 };
                 room.Clients.Add(client);
                 _clientsByToken[RelayWire.TokenText(token)] = client;
+                UpdateRejoinReservationLocked(room, client, newRejoinToken, rejoinHash);
+                rejoinTokenText = newRejoinToken;
             }
         }
 
@@ -1021,12 +1141,14 @@ internal sealed class RelayServer
         {
             ["ok"] = true,
             ["action"] = "join_room",
-            ["protocol"] = 1,
+            ["protocol"] = ProtocolVersion,
             ["clientToken"] = RelayWire.TokenText(client.Token),
             ["roomId"] = room.RoomId,
             ["roomName"] = room.RoomName,
             ["hostName"] = room.HostName,
-            ["graceSeconds"] = _config.GraceSeconds
+            ["graceSeconds"] = _config.GraceSeconds,
+            ["rejoinToken"] = rejoinTokenText,
+            ["rejoinReservationSeconds"] = _config.RejoinReservationSeconds
         };
     }
 
@@ -1062,7 +1184,16 @@ internal sealed class RelayServer
             if (client != null)
             {
                 client.Endpoint = remote;
-                client.LastSeen = DateTime.UtcNow;
+                Room? room = _roomsByToken.Values.FirstOrDefault(
+                    candidate => candidate.Clients.Contains(client));
+                if (room != null)
+                {
+                    TouchRejoinReservationLocked(room, client);
+                }
+                else
+                {
+                    client.LastSeen = DateTime.UtcNow;
+                }
             }
         }
         return client == null
@@ -1245,6 +1376,13 @@ internal sealed class RelayServer
 
                             room.Clients.Remove(client);
                             _clientsByToken.Remove(RelayWire.TokenText(client.Token));
+                            RejoinReservation? reservation = room.RejoinReservations.FirstOrDefault(
+                                candidate => candidate.NetId == client.NetId);
+                            if (reservation != null)
+                            {
+                                reservation.ExpiresAt = now.AddSeconds(
+                                    _config.RejoinReservationSeconds);
+                            }
                             QueueEventLocked(
                                 room,
                                 new JsonObject
@@ -1258,6 +1396,10 @@ internal sealed class RelayServer
                             Console.WriteLine($"玩家超时移除：{client.Name} / {room.RoomName}");
                         }
 
+                        room.RejoinReservations.RemoveAll(reservation =>
+                            reservation.ExpiresAt <= now &&
+                            room.Clients.All(client =>
+                                client.NetId != reservation.NetId));
                         RecalculatePauseLocked(room);
                         if (!room.Paused && room.HostEndpoint == null)
                         {
@@ -1408,7 +1550,7 @@ internal sealed class RelayServer
         }
     }
 
-    private JsonArray BuildRoomList()
+    private JsonArray BuildRoomList(JsonElement? request = null)
     {
         JsonArray rooms = new();
         lock (_gate)
@@ -1423,6 +1565,15 @@ internal sealed class RelayServer
                     hostOnline &&
                     room.Clients.Count + 1 < room.MaxPlayers &&
                     (now - room.CreatedAt).TotalSeconds > 0;
+                RejoinReservation? authorizedReservation = FindAuthorizedRejoinLocked(
+                    room,
+                    request,
+                    now);
+                bool rejoinable = hostOnline && authorizedReservation != null;
+                if (room.Started && !rejoinable)
+                {
+                    continue;
+                }
 
                 rooms.Add(new JsonObject
                 {
@@ -1435,6 +1586,10 @@ internal sealed class RelayServer
                     ["maxPlayers"] = room.MaxPlayers,
                     ["modVersion"] = room.ModVersion,
                     ["joinable"] = joinable,
+                    ["rejoinable"] = rejoinable,
+                    ["rejoinExpiresAt"] = authorizedReservation?.ExpiresAt
+                        .ToString("O", System.Globalization.CultureInfo.InvariantCulture),
+                    ["reservedPlayers"] = room.RejoinReservations.Count,
                     ["players"] = BuildRoster(room)
                     ,
                     ["savedSlots"] = BuildSavedSlots(room)
@@ -1520,9 +1675,135 @@ internal sealed class RelayServer
         }
     }
 
+    private static (string Text, byte[] Hash) NewRejoinCredential()
+    {
+        byte[] token = RelayWire.NewToken(RelayWire.HostTokenBytes);
+        return (RelayWire.TokenText(token), SHA256.HashData(token));
+    }
+
+    private void UpdateRejoinReservationLocked(
+        Room room,
+        ClientSession client,
+        string tokenText,
+        byte[] tokenHash)
+    {
+        if (!RelayWire.TryParseToken(tokenText, RelayWire.HostTokenBytes, out byte[] _))
+        {
+            throw new InvalidOperationException("Generated rejoin token is invalid.");
+        }
+
+        DateTime expiresAt = DateTime.UtcNow.AddSeconds(_config.RejoinReservationSeconds);
+        RejoinReservation? reservation = room.RejoinReservations.FirstOrDefault(
+            candidate => candidate.NetId == client.NetId);
+        if (reservation == null)
+        {
+            room.RejoinReservations.Add(new RejoinReservation
+            {
+                NetId = client.NetId,
+                Name = client.Name,
+                TokenHash = tokenHash,
+                ExpiresAt = expiresAt
+            });
+            return;
+        }
+
+        room.RejoinReservations.Remove(reservation);
+        room.RejoinReservations.Add(new RejoinReservation
+        {
+            NetId = client.NetId,
+            Name = client.Name,
+            TokenHash = tokenHash,
+            ExpiresAt = expiresAt
+        });
+    }
+
+    private void TouchRejoinReservationLocked(Room room, ClientSession client)
+    {
+        DateTime now = DateTime.UtcNow;
+        client.LastSeen = now;
+        RejoinReservation? reservation = room.RejoinReservations.FirstOrDefault(
+            candidate => candidate.NetId == client.NetId);
+        if (reservation == null)
+        {
+            room.RejoinReservations.Add(new RejoinReservation
+            {
+                NetId = client.NetId,
+                Name = client.Name,
+                TokenHash = client.RejoinTokenHash,
+                ExpiresAt = now.AddSeconds(_config.RejoinReservationSeconds)
+            });
+            return;
+        }
+        reservation.ExpiresAt = now.AddSeconds(_config.RejoinReservationSeconds);
+    }
+
+    private static bool TryAuthorizeRejoinLocked(
+        Room room,
+        ulong netId,
+        string tokenText,
+        out RejoinReservation? reservation)
+    {
+        reservation = null;
+        if (!RelayWire.TryParseToken(
+                tokenText,
+                RelayWire.HostTokenBytes,
+                out byte[] token))
+        {
+            return false;
+        }
+
+        byte[] hash = SHA256.HashData(token);
+        DateTime now = DateTime.UtcNow;
+        reservation = room.RejoinReservations.FirstOrDefault(candidate =>
+            candidate.NetId == netId &&
+            candidate.ExpiresAt > now &&
+            CryptographicOperations.FixedTimeEquals(candidate.TokenHash, hash));
+        return reservation != null;
+    }
+
+    private RejoinReservation? FindAuthorizedRejoinLocked(
+        Room room,
+        JsonElement? request,
+        DateTime now)
+    {
+        if (!request.HasValue ||
+            !request.Value.TryGetProperty("rejoinClaims", out JsonElement claims) ||
+            claims.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+
+        int checkedClaims = 0;
+        foreach (JsonElement claim in claims.EnumerateArray())
+        {
+            if (++checkedClaims > 32)
+            {
+                break;
+            }
+            if (!string.Equals(
+                    ReadString(claim, "roomId"),
+                    room.RoomId,
+                    StringComparison.Ordinal) ||
+                !ulong.TryParse(ReadString(claim, "netId"), out ulong netId) ||
+                !TryAuthorizeRejoinLocked(
+                    room,
+                    netId,
+                    ReadString(claim, "rejoinToken"),
+                    out RejoinReservation? reservation) ||
+                reservation == null ||
+                reservation.ExpiresAt <= now)
+            {
+                continue;
+            }
+            return reservation;
+        }
+        return null;
+    }
+
     private void RemoveRoomLocked(Room room)
     {
         _roomsByToken.Remove(room.RoomId);
+        room.RejoinReservations.Clear();
         foreach (ClientSession client in room.Clients)
         {
             _clientsByToken.Remove(RelayWire.TokenText(client.Token));
@@ -1532,15 +1813,19 @@ internal sealed class RelayServer
     private async Task SendErrorAsync(
         ControlConnection control,
         string message,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? code = null)
     {
-        await control.SendAsync(
-            new JsonObject
-            {
-                ["ok"] = false,
-                ["error"] = message
-            },
-            cancellationToken);
+        JsonObject response = new()
+        {
+            ["ok"] = false,
+            ["error"] = message
+        };
+        if (!string.IsNullOrWhiteSpace(code))
+        {
+            response["errorCode"] = code;
+        }
+        await control.SendAsync(response, cancellationToken);
     }
 
     private static string ReadString(JsonElement request, string property)

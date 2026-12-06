@@ -13,8 +13,8 @@ public static class Entry
         harmony.PatchAll(typeof(Entry).Assembly);
         RelayLog.Info(
             RelayConfig.Enabled
-                ? $"已加载。服务器 {RelayConfig.ServerHost}:{RelayConfig.ServerPort}"
-                : "已加载，联机优化当前未开启。");
+                ? $"已加载。自定义服务器 {RelayConfig.ServerHost}:{RelayConfig.ServerPort}，断线重连={RelayConfig.ReconnectEnabled}。"
+                : $"已加载。自定义服务器未开启，断线重连={RelayConfig.ReconnectEnabled}。");
     }
 }
 

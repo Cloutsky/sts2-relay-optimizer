@@ -20,6 +20,9 @@ internal sealed record RelayRoomInfo(
     int PlayerCount,
     int MaxPlayers,
     bool Joinable,
+    bool Started,
+    bool Rejoinable,
+    int ReservedPlayers,
     IReadOnlyList<RelayPlayerInfo> Players,
     IReadOnlyList<RelaySavedSlot> SavedSlots);
 
@@ -31,10 +34,13 @@ internal sealed record RelayConnectionTestResult(
 
 internal sealed class RelayServerRejectedException : IOException
 {
-    public RelayServerRejectedException(string message)
+    public RelayServerRejectedException(string message, string? code = null)
         : base(message)
     {
+        Code = code ?? string.Empty;
     }
+
+    public string Code { get; }
 }
 
 internal static class RelayRoomCatalog
@@ -53,7 +59,8 @@ internal static class RelayRoomCatalog
             RoomsByDisplayId.Clear();
             foreach (RelayRoomInfo room in rooms)
             {
-                if (!room.Joinable || room.Players.Count >= room.MaxPlayers)
+                if ((!room.Joinable && !room.Rejoinable) ||
+                    (room.Joinable && room.Players.Count >= room.MaxPlayers))
                 {
                     continue;
                 }
@@ -62,8 +69,13 @@ internal static class RelayRoomCatalog
                 RoomsById[room.RoomId] = room;
                 ulong displayId = MakeDisplayId(room.RoomId);
                 RoomsByDisplayId[displayId] = room;
+                string mode = room.Rejoinable
+                    ? "重连"
+                    : room.SavedSlots.Count > 0
+                        ? "存档"
+                        : string.Empty;
                 DisplayNames[displayId] =
-                    $"{(room.SavedSlots.Count > 0 ? "存档 · " : string.Empty)}{room.HostName} · {room.RoomName} · {room.PlayerCount}/{room.MaxPlayers}";
+                    $"{(mode.Length > 0 ? mode + " · " : string.Empty)}{room.HostName} · {room.RoomName} · {room.PlayerCount}/{room.MaxPlayers}";
                 ApplyRosterUnsafe(room.Players);
             }
         }
@@ -163,12 +175,21 @@ internal static class RelayApi
         timeout.CancelAfter(TimeSpan.FromSeconds(6));
         using TcpClient tcp = await ConnectTcpAsync(host, port, timeout.Token);
         using StreamReader reader = NewReader(tcp);
+        IReadOnlyList<RelayRejoinClaim> claims = RelayRejoinStore.GetClaims(host, port);
+        JsonArray claimNodes = new(
+            claims.Select(claim => (JsonNode)new JsonObject
+            {
+                ["roomId"] = claim.RoomId,
+                ["netId"] = claim.NetId.ToString(),
+                ["rejoinToken"] = claim.RejoinToken
+            }).ToArray());
         await SendRequestAsync(
             tcp,
             new JsonObject
             {
                 ["action"] = "list_rooms",
-                ["protocol"] = 1
+                ["protocol"] = 2,
+                ["rejoinClaims"] = claimNodes
             },
             timeout.Token);
         string? line = await reader.ReadLineAsync(timeout.Token);
@@ -294,6 +315,9 @@ internal static class RelayApi
             ReadInt(item, "playerCount", 1),
             ReadInt(item, "maxPlayers", 4),
             ReadBool(item, "joinable"),
+            ReadBool(item, "started"),
+            ReadBool(item, "rejoinable"),
+            ReadInt(item, "reservedPlayers", 0),
             players,
             savedSlots);
     }
@@ -389,7 +413,11 @@ internal static class RelayApi
                              error.ValueKind == JsonValueKind.String
                 ? error.GetString() ?? "服务器拒绝请求"
                 : "服务器拒绝请求";
-            throw new RelayServerRejectedException(message);
+            string code = root.TryGetProperty("errorCode", out JsonElement codeValue) &&
+                          codeValue.ValueKind == JsonValueKind.String
+                ? codeValue.GetString() ?? string.Empty
+                : string.Empty;
+            throw new RelayServerRejectedException(message, code);
         }
     }
 

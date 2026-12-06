@@ -132,10 +132,20 @@ internal static class RelayJoinScreen
             string localName = RelaySteamNames.LocalNickname ??
                 RelayConfig.EffectiveNickname;
             RelayNameDirectory.Register(netId, localName);
+            string? rejoinToken =
+                room.Rejoinable &&
+                RelayRejoinStore.TryGet(
+                    RelayConfig.ServerHost,
+                    RelayConfig.ServerPort,
+                    room.RoomId,
+                    out RelayRejoinClaim claim)
+                    ? claim.RejoinToken
+                    : null;
             RelayClientInitializer initializer = new(
                 room,
                 netId,
-                localName);
+                localName,
+                rejoinToken);
             await screen.JoinGameAsync(initializer);
         }
         catch (Exception error)
@@ -150,6 +160,16 @@ internal static class RelayJoinScreen
 
     private static ulong? ResolveJoinNetId(RelayRoomInfo room)
     {
+        if (room.Rejoinable &&
+            RelayRejoinStore.TryGet(
+                RelayConfig.ServerHost,
+                RelayConfig.ServerPort,
+                room.RoomId,
+                out RelayRejoinClaim rejoinClaim))
+        {
+            return rejoinClaim.NetId;
+        }
+
         if (room.SavedSlots.Count == 0)
         {
             return RelayConfig.GetOrCreateClientNetId();

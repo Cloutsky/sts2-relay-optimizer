@@ -152,6 +152,25 @@ try {
         throw "Server did not open TCP port $Port."
     }
 
+    $oldTcp = [Net.Sockets.TcpClient]::new('127.0.0.1', $Port)
+    $oldReader = [IO.StreamReader]::new($oldTcp.GetStream())
+    $oldWriter = [IO.StreamWriter]::new($oldTcp.GetStream())
+    $oldWriter.NewLine = "`n"
+    Write-Control $oldWriter @{
+        action = 'create_room'
+        protocol = 1
+        roomName = 'Old Protocol'
+        nickname = 'Old Client'
+        netId = '1'
+        maxPlayers = 4
+        modVersion = '1.1.0'
+    }
+    $oldRejected = Read-Control $oldReader
+    if ($oldRejected.ok -or $oldRejected.error -notmatch '协议不一致') {
+        throw 'The server accepted a client using the obsolete relay protocol.'
+    }
+    $oldTcp.Dispose()
+
     $hostTcp = [Net.Sockets.TcpClient]::new('127.0.0.1', $Port)
     $hostReader = [IO.StreamReader]::new($hostTcp.GetStream())
     $hostWriter = [IO.StreamWriter]::new($hostTcp.GetStream())
@@ -159,7 +178,7 @@ try {
     $hostWriter.AutoFlush = $false
     Write-Control $hostWriter @{
         action = 'create_room'
-        protocol = 1
+        protocol = 2
         roomName = 'Smoke Room'
         nickname = 'Smoke Host'
         netId = '1'
@@ -187,7 +206,7 @@ try {
     $listReader = [IO.StreamReader]::new($listTcp.GetStream())
     $listWriter = [IO.StreamWriter]::new($listTcp.GetStream())
     $listWriter.NewLine = "`n"
-    Write-Control $listWriter @{ action = 'list_rooms'; protocol = 1 }
+    Write-Control $listWriter @{ action = 'list_rooms'; protocol = 2 }
     $listed = Read-Control $listReader
     if (-not $listed.ok -or $listed.rooms.Count -lt 1) {
         throw 'Created room did not appear in the server room list.'
@@ -211,7 +230,7 @@ try {
     $clientWriter.NewLine = "`n"
     Write-Control $clientWriter @{
         action = 'join_room'
-        protocol = 1
+        protocol = 2
         roomId = $created.roomId
         nickname = 'Smoke Client'
         netId = '4242424242'
@@ -219,6 +238,9 @@ try {
     }
     $joined = Read-Control $clientReader
     if (-not $joined.ok) { throw "Join failed: $($joined.error)" }
+    if ([string]::IsNullOrWhiteSpace($joined.rejoinToken)) {
+        throw 'Join response did not include a rejoin credential.'
+    }
 
     $clientUdp = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 0))
     $clientToken = Decode-Token $joined.clientToken
@@ -265,9 +287,18 @@ try {
         throw 'Server did not leave the paused state.'
     }
 
+    Write-Control $hostWriter @{
+        action = 'set_started'
+        hostToken = $created.hostToken
+        started = $true
+    }
+    $started = Read-ControlUntil $hostReader 'set_started'
+    if (-not $started.ok) { throw "Set started failed: $($started.error)" }
+
     Write-Control $clientWriter @{
         action = 'leave_room'
         clientToken = $joined.clientToken
+        revokeRejoin = $false
     }
     $left = Read-ControlUntil $clientReader 'leave_room'
     if (-not $left.ok) { throw "Leave failed: $($left.error)" }
@@ -279,23 +310,114 @@ try {
 
     $clientTcp.Dispose()
 
+    $hiddenListTcp = [Net.Sockets.TcpClient]::new('127.0.0.1', $Port)
+    $hiddenListReader = [IO.StreamReader]::new($hiddenListTcp.GetStream())
+    $hiddenListWriter = [IO.StreamWriter]::new($hiddenListTcp.GetStream())
+    $hiddenListWriter.NewLine = "`n"
+    Write-Control $hiddenListWriter @{ action = 'list_rooms'; protocol = 2 }
+    $hiddenList = Read-Control $hiddenListReader
+    if (@($hiddenList.rooms | Where-Object { $_.roomId -eq $created.roomId }).Count -ne 0) {
+        throw 'Started room was exposed to a client without a rejoin credential.'
+    }
+    $hiddenListTcp.Dispose()
+
+    $claimsListTcp = [Net.Sockets.TcpClient]::new('127.0.0.1', $Port)
+    $claimsListReader = [IO.StreamReader]::new($claimsListTcp.GetStream())
+    $claimsListWriter = [IO.StreamWriter]::new($claimsListTcp.GetStream())
+    $claimsListWriter.NewLine = "`n"
+    Write-Control $claimsListWriter @{
+        action = 'list_rooms'
+        protocol = 2
+        rejoinClaims = @(
+            @{
+                roomId = $created.roomId
+                netId = '4242424242'
+                rejoinToken = $joined.rejoinToken
+            }
+        )
+    }
+    $claimsList = Read-Control $claimsListReader
+    $recoverableRoom = @($claimsList.rooms | Where-Object { $_.roomId -eq $created.roomId })
+    if ($recoverableRoom.Count -ne 1 -or -not $recoverableRoom[0].rejoinable) {
+        throw 'Started room was not returned to the holder of a valid rejoin credential.'
+    }
+    $claimsListTcp.Dispose()
+
+    $publicRejoinTcp = [Net.Sockets.TcpClient]::new('127.0.0.1', $Port)
+    $publicRejoinReader = [IO.StreamReader]::new($publicRejoinTcp.GetStream())
+    $publicRejoinWriter = [IO.StreamWriter]::new($publicRejoinTcp.GetStream())
+    $publicRejoinWriter.NewLine = "`n"
+    Write-Control $publicRejoinWriter @{
+        action = 'join_room'
+        protocol = 2
+        roomId = $created.roomId
+        nickname = 'Intruder'
+        netId = '999999999'
+        modVersion = '1.1.0'
+    }
+    $publicRejoin = Read-Control $publicRejoinReader
+    if ($publicRejoin.ok) {
+        throw 'Started room accepted a client without a rejoin credential.'
+    }
+    if ($publicRejoin.errorCode -ne 'rejoin_denied') {
+        throw "Unexpected unauthenticated rejoin error code: $($publicRejoin.errorCode)."
+    }
+    $publicRejoinTcp.Dispose()
+
     $rejoinTcp = [Net.Sockets.TcpClient]::new('127.0.0.1', $Port)
     $rejoinReader = [IO.StreamReader]::new($rejoinTcp.GetStream())
     $rejoinWriter = [IO.StreamWriter]::new($rejoinTcp.GetStream())
     $rejoinWriter.NewLine = "`n"
     Write-Control $rejoinWriter @{
         action = 'join_room'
-        protocol = 1
+        protocol = 2
         roomId = $created.roomId
         nickname = 'Smoke Client'
         netId = '4242424242'
         modVersion = '1.1.0'
+        rejoinToken = $joined.rejoinToken
     }
     $rejoined = Read-Control $rejoinReader
     if (-not $rejoined.ok) {
-        throw "Immediate rejoin with the same NetId failed: $($rejoined.error)"
+        throw "Started-run rejoin with a valid credential failed: $($rejoined.error)"
+    }
+    if ([string]::IsNullOrWhiteSpace($rejoined.rejoinToken) -or
+        $rejoined.rejoinToken -eq $joined.rejoinToken) {
+        throw 'Rejoin credential was not rotated.'
     }
 
+    $rejoinUdp = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 0))
+    $rejoinToken = Decode-Token $rejoined.clientToken
+    $rejoinHeartbeat = Bytes-Type 6 $rejoinToken
+    $null = $rejoinUdp.Send($rejoinHeartbeat, $rejoinHeartbeat.Length, '127.0.0.1', $Port)
+    Start-Sleep -Milliseconds 100
+
+    $replaceTcp = [Net.Sockets.TcpClient]::new('127.0.0.1', $Port)
+    $replaceReader = [IO.StreamReader]::new($replaceTcp.GetStream())
+    $replaceWriter = [IO.StreamWriter]::new($replaceTcp.GetStream())
+    $replaceWriter.NewLine = "`n"
+    Write-Control $replaceWriter @{
+        action = 'join_room'
+        protocol = 2
+        roomId = $created.roomId
+        nickname = 'Smoke Client'
+        netId = '4242424242'
+        modVersion = '1.1.0'
+        rejoinToken = $rejoined.rejoinToken
+    }
+    $replacing = Read-Control $replaceReader
+    if (-not $replacing.ok) {
+        throw "Replacing an active rejoin session failed: $($replacing.error)"
+    }
+    $rejoiningEvent = Read-EventUntil $hostReader 'client_rejoining'
+    if ($rejoiningEvent.netId -ne '4242424242') {
+        throw "Unexpected client_rejoining NetId: $($rejoiningEvent.netId)."
+    }
+    $rejoinTcp.Dispose()
+    $rejoinUdp.Dispose()
+    $rejoined = $replacing
+    $rejoinTcp = $replaceTcp
+    $rejoinReader = $replaceReader
     $rejoinUdp = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 0))
     $rejoinToken = Decode-Token $rejoined.clientToken
     $rejoinHeartbeat = Bytes-Type 6 $rejoinToken
@@ -317,7 +439,7 @@ try {
     $resumeWriter.NewLine = "`n"
     Write-Control $resumeWriter @{
         action = 'resume_client'
-        protocol = 1
+        protocol = 2
         clientToken = $rejoined.clientToken
     }
     $resumeRejected = Read-Control $resumeReader
@@ -327,7 +449,7 @@ try {
     $rejoinTcp.Dispose()
     $resumeTcp.Dispose()
 
-    Write-Output 'PASS: room discovery, saved slots, TCP/UDP probe, relay traffic, host-side client removal, immediate same-NetId rejoin, pause/resume, UDP room-close fallback, terminal reconnect rejection, and host close succeeded.'
+    Write-Output 'PASS: protocol-v2 enforcement, room discovery, private started-room recovery, credential rotation, active-session replacement, saved slots, TCP/UDP probe, relay traffic, host-side client removal, pause/resume, UDP room-close fallback, terminal reconnect rejection, and host close succeeded.'
 }
 finally {
     if ($process -and -not $process.HasExited) {

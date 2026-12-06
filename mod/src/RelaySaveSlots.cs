@@ -24,6 +24,8 @@ internal static class RelaySaveSlots
     internal sealed class SaveLedger
     {
         public Dictionary<string, List<RelaySavedSlotEntry>> Runs { get; set; } = new();
+        public Dictionary<string, string> LocalPlayerIds { get; set; } = new();
+        public HashSet<string> CanonicalizedRuns { get; set; } = new();
     }
 
     internal sealed class RelaySavedSlotEntry
@@ -82,7 +84,7 @@ internal static class RelaySaveSlots
 
         if (startTime.HasValue)
         {
-            Record(startTime.Value, resolved);
+            Record(startTime.Value, resolved, 1);
         }
         return resolved;
     }
@@ -158,7 +160,7 @@ internal static class RelaySaveSlots
             _pendingStartTime = run.StartTime;
         }
         RelayNameDirectory.Register(1, RelayConfig.EffectiveNickname);
-        Record(run.StartTime, slots);
+        Record(run.StartTime, slots, 1);
     }
 
     public static void RecordCurrentRun()
@@ -184,7 +186,7 @@ internal static class RelaySaveSlots
                     player.Character.Id.Entry,
                     player.NetId == localId));
             }
-            Record(save.StartTime, slots);
+            Record(save.StartTime, slots, localId);
         }
         catch (Exception error)
         {
@@ -192,14 +194,18 @@ internal static class RelaySaveSlots
         }
     }
 
-    public static void Record(long startTime, IEnumerable<RelaySavedSlot> slots)
+    public static void Record(
+        long startTime,
+        IEnumerable<RelaySavedSlot> slots,
+        ulong? localPlayerId = null)
     {
         try
         {
             lock (Sync)
             {
                 SaveLedger ledger = LoadLedgerUnsafe();
-                ledger.Runs[startTime.ToString(CultureInfo.InvariantCulture)] = slots
+                string key = startTime.ToString(CultureInfo.InvariantCulture);
+                ledger.Runs[key] = slots
                     .Select(slot => new RelaySavedSlotEntry
                     {
                         NetId = slot.NetId.ToString(CultureInfo.InvariantCulture),
@@ -208,12 +214,152 @@ internal static class RelaySaveSlots
                         IsHost = slot.IsHost
                     })
                     .ToList();
+                if (localPlayerId.HasValue)
+                {
+                    ledger.LocalPlayerIds[key] = localPlayerId.Value.ToString(
+                        CultureInfo.InvariantCulture);
+                }
                 SaveLedgerUnsafe(ledger);
             }
         }
         catch (Exception error)
         {
             RelayLog.Warn($"保存多人存档槽位名称失败：{error.Message}");
+        }
+    }
+
+    public static bool TryGetLocalPlayerId(long startTime, out ulong playerId)
+    {
+        playerId = 0;
+        try
+        {
+            lock (Sync)
+            {
+                SaveLedger ledger = LoadLedgerUnsafe();
+                string key = startTime.ToString(CultureInfo.InvariantCulture);
+                if (ledger.LocalPlayerIds.TryGetValue(key, out string? stored) &&
+                    ulong.TryParse(
+                        stored,
+                        NumberStyles.None,
+                        CultureInfo.InvariantCulture,
+                        out playerId))
+                {
+                    return true;
+                }
+                if (!ledger.Runs.TryGetValue(
+                        key,
+                        out List<RelaySavedSlotEntry>? slots))
+                {
+                    return false;
+                }
+
+                List<ulong> localSlots = slots
+                    .Where(slot => slot.IsHost)
+                    .Select(slot => ulong.TryParse(
+                        slot.NetId,
+                        NumberStyles.None,
+                        CultureInfo.InvariantCulture,
+                        out ulong id)
+                        ? (ulong?)id
+                        : null)
+                    .Where(id => id.HasValue)
+                    .Select(id => id!.Value)
+                    .Distinct()
+                    .ToList();
+                if (localSlots.Count != 1)
+                {
+                    return false;
+                }
+                playerId = localSlots[0];
+                return true;
+            }
+        }
+        catch (Exception error)
+        {
+            RelayLog.Warn($"读取多人存档本机身份失败：{error.Message}");
+            return false;
+        }
+    }
+
+    public static bool TryGetPlayerNames(
+        long startTime,
+        out IReadOnlyDictionary<ulong, string> names)
+    {
+        names = new Dictionary<ulong, string>();
+        try
+        {
+            lock (Sync)
+            {
+                SaveLedger ledger = LoadLedgerUnsafe();
+                string key = startTime.ToString(CultureInfo.InvariantCulture);
+                if (!ledger.Runs.TryGetValue(
+                        key,
+                        out List<RelaySavedSlotEntry>? slots))
+                {
+                    return false;
+                }
+
+                Dictionary<ulong, string> loaded = new();
+                foreach (RelaySavedSlotEntry slot in slots)
+                {
+                    if (ulong.TryParse(
+                            slot.NetId,
+                            NumberStyles.None,
+                            CultureInfo.InvariantCulture,
+                            out ulong netId) &&
+                        !string.IsNullOrWhiteSpace(slot.Name))
+                    {
+                        loaded[netId] = slot.Name;
+                    }
+                }
+                names = loaded;
+                return loaded.Count > 0;
+            }
+        }
+        catch (Exception error)
+        {
+            RelayLog.Warn($"读取多人存档玩家名称失败：{error.Message}");
+            return false;
+        }
+    }
+
+    public static void MarkLocalHistoryCanonicalized(
+        long startTime,
+        ulong localPlayerId)
+    {
+        try
+        {
+            lock (Sync)
+            {
+                SaveLedger ledger = LoadLedgerUnsafe();
+                string key = startTime.ToString(CultureInfo.InvariantCulture);
+                ledger.LocalPlayerIds[key] = localPlayerId.ToString(
+                    CultureInfo.InvariantCulture);
+                ledger.CanonicalizedRuns.Add(key);
+                SaveLedgerUnsafe(ledger);
+            }
+        }
+        catch (Exception error)
+        {
+            RelayLog.Warn($"记录客机历史身份失败：{error.Message}");
+        }
+    }
+
+    public static bool IsLocalHistoryCanonicalized(long startTime)
+    {
+        try
+        {
+            lock (Sync)
+            {
+                SaveLedger ledger = LoadLedgerUnsafe();
+                return ledger.CanonicalizedRuns.Contains(
+                    startTime.ToString(CultureInfo.InvariantCulture));
+            }
+        }
+        catch (Exception error)
+        {
+            RelayLog.Warn($"读取客机历史身份失败：{error.Message}");
+            return false;
         }
     }
 

@@ -28,7 +28,7 @@ internal static class RelaySettingsUi
                 Name = ButtonName,
                 Text = "联机优化设置",
                 FocusMode = Control.FocusModeEnum.All,
-                TooltipText = "配置中继服务器、昵称与联机优化开关",
+                TooltipText = "配置自定义服务器、断线重连和联机昵称",
                 ZIndex = 20,
                 AnchorLeft = 1,
                 AnchorRight = 1,
@@ -201,17 +201,25 @@ internal static class RelaySettingsUi
 
         Label description = new()
         {
-            Text = "开启后，联机加入页面只显示当前服务器上的可加入房间；Steam 好友联机通道不会用于本模式。修改设置后请重新创建房间。",
+            Text = "自定义服务器与断线重连相互独立。启用自定义服务器时，加入页面显示服务器房间；断线重连同时适用于 Steam 联机和自定义服务器联机。修改设置后请重新创建房间。",
             AutowrapMode = TextServer.AutowrapMode.WordSmart
         };
         body.AddChild(description);
 
-        CheckButton enabled = new()
+        CheckButton customServerEnabled = new()
         {
-            Text = "开启联机优化",
+            Text = "启用自定义服务器",
             ButtonPressed = RelayConfig.Enabled
         };
-        body.AddChild(enabled);
+        body.AddChild(customServerEnabled);
+
+        CheckButton reconnectEnabled = new()
+        {
+            Text = "启用断线重连（实验性）",
+            ButtonPressed = RelayConfig.ReconnectEnabled,
+            TooltipText = "断线重连需要同一房间内的所有玩家都开启此选项。任意一名玩家关闭时，无法保证断线后恢复。"
+        };
+        body.AddChild(reconnectEnabled);
 
         body.AddChild(LabelText("服务器 IP 或域名"));
         LineEdit host = new()
@@ -297,7 +305,7 @@ internal static class RelaySettingsUi
             string nicknameText = RelayConfig.SanitizeNickname(nickname.Text);
             string normalizedHost = hostText;
             int normalizedPort = (int)port.Value;
-            if ((enabled.ButtonPressed || !string.IsNullOrWhiteSpace(hostText)) &&
+            if ((customServerEnabled.ButtonPressed || !string.IsNullOrWhiteSpace(hostText)) &&
                 !RelayConfig.TryNormalizeEndpoint(
                     hostText,
                     normalizedPort,
@@ -315,13 +323,24 @@ internal static class RelaySettingsUi
             }
 
             RelayConfig.Save(
-                enabled.ButtonPressed,
+                customServerEnabled.ButtonPressed,
+                reconnectEnabled.ButtonPressed,
                 normalizedHost,
                 normalizedPort,
                 nicknameText);
             layer.QueueFree();
         }));
         actions.AddChild(save);
+
+        void UpdateServerControls()
+        {
+            bool serverEnabled = customServerEnabled.ButtonPressed;
+            host.Editable = serverEnabled;
+            port.Editable = serverEnabled;
+            test.Disabled = !serverEnabled;
+        }
+        customServerEnabled.Toggled += _ => UpdateServerControls();
+        UpdateServerControls();
 
         game.AddChild(layer);
     }
