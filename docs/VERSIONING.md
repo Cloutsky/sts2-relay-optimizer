@@ -37,6 +37,7 @@ EE1F881B904135AEC8607B16042401CFB0691A845E1DDD248AF8AE1800C93A8B
 ## 3. 版本文件
 
 - `VERSION`：当前客户端版本号。
+- `SERVER_VERSION`：当前服务器发布版本号。
 - `CLIENT_VERSION`：DLL 内部上报的客户端兼容版本。
 - `CHANGELOG.md`：面向用户和维护者的版本记录。
 - `mod/src/RelayBuildInfo.cs`：写入客户端的模组版本与协议版本。
@@ -59,6 +60,10 @@ EE1F881B904135AEC8607B16042401CFB0691A845E1DDD248AF8AE1800C93A8B
 9. 新建 `releases/workshop-<version>/`，保存实际上传通过的完整工作区。
 10. 为发布二进制生成 `SHA256SUMS.txt`。
 11. 更新 `releases/README.md` 与创意工坊页面。
+
+确认改动可以发布后，优先运行 `scripts/release-update.ps1`，由脚本执行上述
+版本同步、构建测试、工作区归档、Steam 上传和服务器 GitHub Release。具体用法
+见 `docs/DEVELOPMENT.md`。
 
 ## 5. 版本号规则
 

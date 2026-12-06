@@ -18,6 +18,12 @@ $serverRoot = Join-Path $dist 'relay-server'
 $winServerDist = Join-Path $serverRoot 'windows-x64'
 $linuxServerDist = Join-Path $serverRoot 'linux-x64'
 $version = (Get-Content -LiteralPath (Join-Path $projectRoot 'VERSION') -Raw).Trim()
+$serverVersionFile = Join-Path $projectRoot 'SERVER_VERSION'
+$serverVersion = if (Test-Path -LiteralPath $serverVersionFile) {
+    (Get-Content -LiteralPath $serverVersionFile -Raw).Trim()
+} else {
+    $version
+}
 $clientVersion = (Get-Content -LiteralPath (Join-Path $projectRoot 'CLIENT_VERSION') -Raw).Trim()
 $buildInfo = Get-Content -LiteralPath (Join-Path $projectRoot 'mod\src\RelayBuildInfo.cs') -Raw
 if ($buildInfo -notmatch [regex]::Escape("ModVersion = `"$clientVersion`"")) {
@@ -83,13 +89,13 @@ Get-ChildItem -LiteralPath $dist -File -Filter 'sts2_relay_optimizer-*.zip' |
 Get-ChildItem -LiteralPath $dist -File -Filter 'sts2_relay_server-*-x64-*.zip' |
     Remove-Item -Force
 $zipMod = Join-Path $dist "sts2_relay_optimizer-$version.zip"
-$zipWinServer = Join-Path $dist "sts2_relay_server-windows-x64-$version.zip"
+$zipWinServer = Join-Path $dist "sts2_relay_server-windows-x64-$serverVersion.zip"
 if (Test-Path -LiteralPath $zipMod) { Remove-Item -LiteralPath $zipMod -Force }
 if (Test-Path -LiteralPath $zipWinServer) { Remove-Item -LiteralPath $zipWinServer -Force }
 Compress-Archive -Path $modDist -DestinationPath $zipMod
 Compress-Archive -Path $winServerDist -DestinationPath $zipWinServer
 if (-not $SkipLinuxServer) {
-    $zipLinuxServer = Join-Path $dist "sts2_relay_server-linux-x64-$version.zip"
+    $zipLinuxServer = Join-Path $dist "sts2_relay_server-linux-x64-$serverVersion.zip"
     if (Test-Path -LiteralPath $zipLinuxServer) { Remove-Item -LiteralPath $zipLinuxServer -Force }
     Compress-Archive -Path $linuxServerDist -DestinationPath $zipLinuxServer
 }

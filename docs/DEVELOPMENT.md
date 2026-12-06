@@ -27,6 +27,9 @@ docs/                  项目文档
 dist/                  构建产物，不提交源码仓库
 ```
 
+`SERVER_VERSION` 独立记录 GitHub 服务器发布版本。模组与服务器分别通过 Steam
+创意工坊和 GitHub Release 分发，因此不能假设两边版本号必须相同。
+
 ## 3. 构建
 
 在项目根目录执行：
@@ -124,6 +127,7 @@ pwsh .\tests\RelaySmoke.ps1 -Port 39231
 | 位置 | 用途 |
 | --- | --- |
 | `VERSION` | 当前客户端发布版本 |
+| `SERVER_VERSION` | 当前服务器发布版本 |
 | `CLIENT_VERSION` | DLL 内部上报的房间兼容版本 |
 | `CHANGELOG.md` | 已发布版本记录 |
 | `docs/VERSIONING.md` | 组件状态与维护规则 |
@@ -144,7 +148,47 @@ pwsh .\tests\RelaySmoke.ps1 -Port 39231
 - 当前终版是创意工坊 `1.1.1`；公开服务器仍为 `v1.1.0`，未发布与之同号的服务器二进制。
 - 每次发布在 `CHANGELOG.md` 追加记录，并在 `releases/` 保存实际发布的不可变副本。
 
-## 6. Steam 创意工坊工作区
+## 6. 一键提交与发布
+
+日常维护不需要手工执行版本号、复制目录、上传和 GitHub Release 的整套步骤。
+在确认改动可以发布后，向 Codex 说“提交模组更新”或“发布这个修复”即可；项目
+`AGENTS.md` 和全局 `$sts2-relay-release` 技能会调用：
+
+```powershell
+pwsh -NoProfile -File .\scripts\release-update.ps1 `
+  -ChangeType BugFix `
+  -Summary "用户能够观察到的修复内容"
+```
+
+新增功能时把 `-ChangeType` 改为 `Feature`。脚本从最近一次 `VERSION` 提交后的
+差异判断模组与服务端是否改变：
+
+- 模组改变：修补丁号或功能号，同步 `VERSION`、模组清单、创意工坊说明和更新
+  记录，构建并运行测试，更新已安装模组与发布器 `content/`，再运行
+  `ModUploader.exe upload`。
+- 服务器改变：更新 `SERVER_VERSION`，生成 Windows/Linux 压缩包，推送到
+  `codex/automation-release` 源码分支，并创建 `server-v<版本>` GitHub Release。
+- 只改服务器时不上传未变化的模组；只改模组时不创建服务器 Release。
+
+发布前可先查看计划，不修改任何文件或外部状态：
+
+```powershell
+pwsh -NoProfile -File .\scripts\release-update.ps1 `
+  -ChangeType BugFix `
+  -Summary "计划中的修复" `
+  -DryRun
+```
+
+GitHub 发布优先使用 `GH_TOKEN`/`GITHUB_TOKEN`，否则读取 Git Credential
+Manager 中已有的 GitHub 凭据。创建 Release 时会先上传为草稿，全部附件成功后
+才公开。
+
+只有排障或局部重试时才应使用 `-SkipSteamUpload`、`-SkipGitHubRelease`、
+`-SkipTests` 或 `-NoCommit`。普通修复不得改变 `CLIENT_VERSION`；若协议或房间
+兼容规则改变，先确定新的 `ProtocolVersion`，再显式传入
+`-ClientCompatibilityChanged -ProtocolVersion <n>`。
+
+## 7. Steam 创意工坊工作区
 
 发布工作区至少应保持以下结构：
 
@@ -176,7 +220,7 @@ cd "E:\SteamLibrary\steamapps\common\Slay the Spire 2\uploader"
 
 PowerShell 中必须写 `.\ModUploader.exe`，不能写 `.ModUploader.exe`。
 
-## 7. 发布器重复工作区闪退
+## 8. 发布器重复工作区闪退
 
 上游 `ModUploader.exe` 是命令行工具，不是双击后打开窗口的 GUI。
 
@@ -213,7 +257,7 @@ System.IO.IOException: The file ... already exists.
 
 这不是“重复文件”异常，也不代表本地模组清单一定损坏。
 
-## 8. 发布检查表
+## 9. 发布检查表
 
 发布前：
 
@@ -234,7 +278,7 @@ System.IO.IOException: The file ... already exists.
 - [ ] 检查 Windows/Linux 附件和压缩包内容。
 - [ ] 记录已知兼容版本和未验证范围。
 
-## 9. 不要发布的内容
+## 10. 不要发布的内容
 
 - 游戏 `sts2.dll`、Godot 运行库、游戏资源或反编译产物
 - Steamworks 运行库、Steam 登录凭据
