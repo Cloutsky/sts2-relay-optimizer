@@ -1,0 +1,242 @@
+# 开发、测试与发布指南
+
+本文面向维护者，覆盖本地构建、补丁验证、服务器冒烟测试、版本同步和 Steam 创意工坊发布。
+
+## 1. 开发环境
+
+需要：
+
+- Windows 开发机
+- .NET 9 SDK
+- PowerShell
+- 一份可正常加载模组的《杀戮尖塔 2》
+- 游戏数据目录中的 `sts2.dll`、`GodotSharp.dll`、`0Harmony.dll` 和 `Steamworks.NET.dll`
+- 发布创意工坊时需要 Steam 客户端和已登录账号
+
+项目不提交游戏程序集、游戏资源、Steamworks 运行库和登录凭据。
+
+## 2. 目录结构
+
+```text
+mod/                   游戏模组源码
+server/                中转服务器源码
+tests/                 补丁探针与服务器冒烟测试
+scripts/               构建、安装和服务器启动脚本
+sts2_relay_optimizer.json
+docs/                  项目文档
+dist/                  构建产物，不提交源码仓库
+```
+
+## 3. 构建
+
+在项目根目录执行：
+
+```powershell
+pwsh .\scripts\build.ps1 -GameRoot "E:\SteamLibrary\steamapps\common\Slay the Spire 2"
+```
+
+脚本会：
+
+1. 编译模组并输出 `dist/sts2_relay_optimizer/`。
+2. 发布 Windows x64 自包含服务器。
+3. 发布 Linux x64 自包含服务器。
+4. 生成模组、Windows 服务器和 Linux 服务器压缩包。
+
+只构建 Windows 服务器：
+
+```powershell
+pwsh .\scripts\build.ps1 `
+  -GameRoot "E:\SteamLibrary\steamapps\common\Slay the Spire 2" `
+  -SkipLinuxServer
+```
+
+构建输出到模组前，必须完全关闭游戏。安装构建产物：
+
+```powershell
+pwsh .\scripts\install-mod.ps1 `
+  -GameRoot "E:\SteamLibrary\steamapps\common\Slay the Spire 2"
+```
+
+也可以手动复制 `dist/sts2_relay_optimizer/` 到：
+
+```text
+<游戏目录>/mods/sts2_relay_optimizer/
+```
+
+## 4. 测试
+
+### 4.1 补丁探针
+
+补丁探针直接加载真实游戏程序集和发布 DLL，检查 Harmony 能否定位目标方法。
+
+```powershell
+dotnet run --project .\tests\PatchProbe\PatchProbe.csproj -- `
+  "E:\SteamLibrary\steamapps\common\Slay the Spire 2\data_sts2_windows_x86_64" `
+  ".\dist\sts2_relay_optimizer"
+```
+
+预期输出应包含：
+
+```text
+PASS: mod assembly loaded against sts2 <version>; target methods patched=<count>
+```
+
+游戏更新后，如果目标方法未找到、补丁数量异常或运行时报错，不得直接发布。
+
+### 4.2 服务器协议冒烟测试
+
+先完成服务器构建，再运行：
+
+```powershell
+pwsh .\tests\RelaySmoke.ps1 -Port 39231
+```
+
+该测试会启动临时服务器，并验证：
+
+- 房间创建与目录发现
+- 存档槽位随房间返回
+- TCP/UDP 探针
+- 双向 UDP 数据转发
+- 心跳丢失后的暂停
+- 心跳恢复后的解除暂停
+- 房主关闭房间
+
+`RelaySmoke.ps1` 是协议级测试，不能替代两台真实游戏客户端的最终验收。
+
+### 4.3 必做人工验收
+
+每次发布前至少完成：
+
+1. 两台电脑安装相同游戏和模组版本。
+2. 两台电脑连接同一服务器，并分别通过 TCP/UDP 测试。
+3. 房主创建房间，另一名玩家从服务器列表加入。
+4. 开始一局，短暂断开其中一名玩家网络 3-10 秒。
+5. 确认所有端出现原版等待界面，恢复网络后继续。
+6. 房主主动退出，确认房间立即从加入列表消失。
+7. 使用多人存档重新加入，确认槽位映射符合预期。
+
+只在真实双端测试完成后，才能把自动测试结果表述为“完整联机通过”。
+
+## 5. 版本管理
+
+当前版本以根目录 `VERSION` 为客户端主版本基线。发布前必须逐项检查：
+
+| 位置 | 用途 |
+| --- | --- |
+| `VERSION` | 当前客户端发布版本 |
+| `CLIENT_VERSION` | DLL 内部上报的房间兼容版本 |
+| `CHANGELOG.md` | 已发布版本记录 |
+| `docs/VERSIONING.md` | 组件状态与维护规则 |
+| `mod/src/RelayBuildInfo.cs` | 客户端模组版本、协议版本 |
+| `sts2_relay_optimizer.json` | 游戏模组清单中的版本 |
+| `scripts/build.ps1` | 校验版本并生成发布压缩包 |
+| 创意工坊 `workshop.json` | 页面版本、更新说明 |
+| 创意工坊 `content/sts2_relay_optimizer.json` | 玩家实际下载到的清单 |
+| GitHub Release 标签与附件 | 服务器与离线包版本 |
+
+规则：
+
+- 普通修复同步更新 `VERSION`、模组清单和发布说明。
+- 只有允许所有玩家升级房间兼容版本时，才更新 `CLIENT_VERSION` 与 `RelayBuildInfo.ModVersion`。
+- 修改客户端与服务器线格式时，同步更新 `ProtocolVersion`。
+- 客户端与服务器二进制必须来自同一轮构建。
+- 创意工坊模组、GitHub 服务器附件和页面文字必须同步发布。
+- 当前终版是创意工坊 `1.1.1`；公开服务器仍为 `v1.1.0`，未发布与之同号的服务器二进制。
+- 每次发布在 `CHANGELOG.md` 追加记录，并在 `releases/` 保存实际发布的不可变副本。
+
+## 6. Steam 创意工坊工作区
+
+发布工作区至少应保持以下结构：
+
+```text
+sts2_relay_optimizer/
+  workshop.json
+  image.png
+  previews/                可选，每张小于 1 MB
+  content/
+    sts2_relay_optimizer.json
+    sts2_relay_optimizer.dll
+  mod_id.txt               首次成功上传后生成，必须保留
+```
+
+注意：
+
+- `workshop.json` 控制 Steam 页面，不会进入玩家游戏目录。
+- `content/` 才会作为模组内容上传。
+- 根目录的 DLL/JSON 副本不会被当作发布内容，避免保留第二份易失步的副本。
+- `mod_id.txt` 决定后续更新哪个创意工坊项目，丢失后可能误建新项目。
+- `previews/` 不存在时保留已有附加图片；目录存在但为空时可能删除已有附加图片。
+
+上传命令：
+
+```powershell
+cd "E:\SteamLibrary\steamapps\common\Slay the Spire 2\uploader"
+.\ModUploader.exe upload -w ".\sts2_relay_optimizer"
+```
+
+PowerShell 中必须写 `.\ModUploader.exe`，不能写 `.ModUploader.exe`。
+
+## 7. 发布器重复工作区闪退
+
+上游 `ModUploader.exe` 是命令行工具，不是双击后打开窗口的 GUI。
+
+不带参数直接运行时，程序会尝试在默认位置创建 `NewModWorkspace`。如果该目录已经存在，复制模板时使用“不覆盖”模式，遇到同名文件（常见为 `image.png`）会抛出：
+
+```text
+System.IO.IOException: The file ... already exists.
+```
+
+处理方式：
+
+1. 完全关闭 `ModUploader.exe`。
+2. 先备份需要保留的默认工作区。
+3. 将旧的 `NewModWorkspace` 改名或移动到其他目录。
+4. 后续发布直接使用 `upload -w <工作区>`，不要反复双击无参数运行。
+
+创建新工作区时显式指定目录：
+
+```powershell
+.\ModUploader.exe new -w ".\MyNewMod"
+```
+
+不要为了逃避报错而删除 `mod_id.txt`。它是现有创意工坊项目的身份文件。
+
+### `k_EResultTimeout`
+
+若上传在预览图或内容阶段返回 `k_EResultTimeout`，优先检查 Steam 内容 CDN、代理和加速器，而不是重复修改文件：
+
+- 完全退出 Steam 和发布器。
+- 关闭会代理 Steam CDN 的加速器，或切换到稳定节点。
+- 重新启动 Steam，确认创意工坊页面可访问。
+- 测试 `fastly-partner.cdn.steampipe.steamcontent.com:443` 的连通性。
+- 失败后等待一段时间再试，避免高频重试。
+
+这不是“重复文件”异常，也不代表本地模组清单一定损坏。
+
+## 8. 发布检查表
+
+发布前：
+
+- [ ] 游戏版本、模组版本和服务器版本已经统一。
+- [ ] `RelayBuildInfo`、模组清单、`build.ps1` 和 `workshop.json` 版本一致。
+- [ ] 补丁探针通过。
+- [ ] 服务器冒烟测试通过。
+- [ ] 两台真实游戏完成联机、断线和恢复验收。
+- [ ] `content/` 中只有本轮正确版本的 DLL 与清单。
+- [ ] 封面和附加预览图均小于 1 MB。
+- [ ] `mod_id.txt` 指向正确的创意工坊项目。
+
+发布后：
+
+- [ ] 从创意工坊重新订阅或更新，确认下载到的版本正确。
+- [ ] 从 GitHub Release 下载服务器包并实际启动。
+- [ ] 核对页面中的服务器下载链接。
+- [ ] 检查 Windows/Linux 附件和压缩包内容。
+- [ ] 记录已知兼容版本和未验证范围。
+
+## 9. 不要发布的内容
+
+- 游戏 `sts2.dll`、Godot 运行库、游戏资源或反编译产物
+- Steamworks 运行库、Steam 登录凭据
+- 玩家配置、日志中的个人信息或服务器私密地址
+- 本地测试生成的工作区备份、临时目录和构建缓存

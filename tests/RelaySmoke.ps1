@@ -1,0 +1,260 @@
+[CmdletBinding()]
+param(
+    [int]$Port = 39231
+)
+
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$publishedServer = Join-Path $root 'dist\relay-server\windows-x64\Sts2RelayServer.exe'
+$serverDll = Join-Path $root 'server\bin\Release\net9.0\Sts2RelayServer.dll'
+if (-not (Test-Path -LiteralPath $publishedServer) -and
+    -not (Test-Path -LiteralPath $serverDll)) {
+    throw 'Server build not found.'
+}
+
+$temp = Join-Path $env:TEMP ("sts2-relay-smoke-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $temp | Out-Null
+$config = Join-Path $temp 'relay-config.json'
+$stdout = Join-Path $temp 'server.out.log'
+$stderr = Join-Path $temp 'server.err.log'
+$process = $null
+
+function Decode-Token([string]$text) {
+    $normalized = $text.Replace('-', '+').Replace('_', '/')
+    $padding = (4 - ($normalized.Length % 4)) % 4
+    $normalized += ('=' * $padding)
+    return [Convert]::FromBase64String($normalized)
+}
+
+function Write-Control($writer, [hashtable]$message) {
+    $writer.WriteLine(($message | ConvertTo-Json -Compress))
+    $writer.Flush()
+}
+
+function Read-Control($reader) {
+    $task = $reader.ReadLineAsync()
+    if (-not $task.Wait(5000)) {
+        throw 'Timed out waiting for a control message.'
+    }
+    $line = $task.Result
+    if ($null -eq $line) {
+        throw 'Control connection closed unexpectedly.'
+    }
+    return $line | ConvertFrom-Json
+}
+
+function Read-ControlUntil($reader, [string]$action) {
+    for ($i = 0; $i -lt 20; $i++) {
+        $message = Read-Control $reader
+        if ($message.PSObject.Properties.Name -contains 'action' -and $message.action -eq $action) {
+            return $message
+        }
+    }
+    throw "Did not receive control response for action $action."
+}
+
+function Read-EventUntil($reader, [string]$eventName, [object]$paused = $null) {
+    for ($i = 0; $i -lt 40; $i++) {
+        $message = Read-Control $reader
+        Write-Verbose ("control event={0} paused={1} action={2}" -f $message.event, $message.paused, $message.action)
+        if ($message.PSObject.Properties.Name -contains 'event' -and
+            $message.event -eq $eventName -and
+            ($null -eq $paused -or [bool]$message.paused -eq [bool]$paused)) {
+            return $message
+        }
+    }
+    throw "Did not receive event $eventName with paused=$paused."
+}
+
+function Bytes-Type([byte]$type, [byte[]]$body) {
+    $magic = [Text.Encoding]::ASCII.GetBytes('STS2ROP1')
+    $stream = [IO.MemoryStream]::new()
+    $stream.Write($magic, 0, $magic.Length)
+    $stream.WriteByte($type)
+    if ($body.Length -gt 0) {
+        $stream.Write($body, 0, $body.Length)
+    }
+    return $stream.ToArray()
+}
+
+function Receive-Packet($udp, [int]$timeoutMs = 5000) {
+    $udp.Client.ReceiveTimeout = $timeoutMs
+    $remote = [Net.IPEndPoint]::new([Net.IPAddress]::Any, 0)
+    return $udp.Receive([ref]$remote)
+}
+
+function Receive-PacketType($udp, [byte]$type, [int]$timeoutMs = 5000) {
+    $deadline = [DateTime]::UtcNow.AddMilliseconds($timeoutMs)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $remaining = [Math]::Max(100, [int]($deadline - [DateTime]::UtcNow).TotalMilliseconds)
+        $packet = Receive-Packet $udp $remaining
+        if ($packet[8] -eq $type) {
+            return $packet
+        }
+    }
+    throw "Timed out waiting for relay packet type $type."
+}
+
+try {
+    $psi = [Diagnostics.ProcessStartInfo]::new()
+    if (Test-Path -LiteralPath $publishedServer) {
+        $psi.FileName = $publishedServer
+    } else {
+        $psi.FileName = 'dotnet'
+        $psi.ArgumentList.Add($serverDll)
+    }
+    $psi.ArgumentList.Add('--port')
+    $psi.ArgumentList.Add("$Port")
+    $psi.ArgumentList.Add('--config')
+    $psi.ArgumentList.Add($config)
+    $psi.WorkingDirectory = $root
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $process = [Diagnostics.Process]::Start($psi)
+    $null = $process.BeginOutputReadLine()
+    $null = $process.BeginErrorReadLine()
+
+    $ready = $false
+    for ($i = 0; $i -lt 40; $i++) {
+        Start-Sleep -Milliseconds 100
+        try {
+            $probe = [Net.Sockets.TcpClient]::new()
+            $probe.Connect('127.0.0.1', $Port)
+            $probe.Dispose()
+            $ready = $true
+            break
+        } catch {
+        }
+    }
+    if (-not $ready) {
+        throw "Server did not open TCP port $Port."
+    }
+
+    $hostTcp = [Net.Sockets.TcpClient]::new('127.0.0.1', $Port)
+    $hostReader = [IO.StreamReader]::new($hostTcp.GetStream())
+    $hostWriter = [IO.StreamWriter]::new($hostTcp.GetStream())
+    $hostWriter.NewLine = "`n"
+    $hostWriter.AutoFlush = $false
+    Write-Control $hostWriter @{
+        action = 'create_room'
+        protocol = 1
+        roomName = 'Smoke Room'
+        nickname = 'Smoke Host'
+        netId = '1'
+        maxPlayers = 4
+        modVersion = '1.1.0'
+        savedSlots = @(
+            @{ netId = '1'; name = 'Smoke Host'; character = 'IRONCLAD'; isHost = $true },
+            @{ netId = '4242424242'; name = 'Smoke Client'; character = 'SILENT'; isHost = $false }
+        )
+    }
+    $created = Read-Control $hostReader
+    if (-not $created.ok) { throw "Create failed: $($created.error)" }
+
+    $hostUdp = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 0))
+    $roomToken = Decode-Token $created.roomId
+    $hostToken = Decode-Token $created.hostToken
+    $registerBody = [byte[]]::new($roomToken.Length + $hostToken.Length)
+    [Array]::Copy($roomToken, 0, $registerBody, 0, $roomToken.Length)
+    [Array]::Copy($hostToken, 0, $registerBody, $roomToken.Length, $hostToken.Length)
+    $register = Bytes-Type 3 $registerBody
+    $null = $hostUdp.Send($register, $register.Length, '127.0.0.1', $Port)
+    Start-Sleep -Milliseconds 150
+
+    $listTcp = [Net.Sockets.TcpClient]::new('127.0.0.1', $Port)
+    $listReader = [IO.StreamReader]::new($listTcp.GetStream())
+    $listWriter = [IO.StreamWriter]::new($listTcp.GetStream())
+    $listWriter.NewLine = "`n"
+    Write-Control $listWriter @{ action = 'list_rooms'; protocol = 1 }
+    $listed = Read-Control $listReader
+    if (-not $listed.ok -or $listed.rooms.Count -lt 1) {
+        throw 'Created room did not appear in the server room list.'
+    }
+    if ($listed.rooms[0].savedSlots.Count -ne 2) {
+        throw 'Saved-run slots were not preserved in the room list.'
+    }
+
+    $probeUdp = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 0))
+    $probePayload = [byte[]](9, 8, 7, 6)
+    $probe = Bytes-Type 10 $probePayload
+    $null = $probeUdp.Send($probe, $probe.Length, '127.0.0.1', $Port)
+    $probeReply = Receive-Packet $probeUdp
+    if ($probeReply[8] -ne 11 -or (($probeReply[9..($probeReply.Length - 1)] -join ',')) -ne ($probePayload -join ',')) {
+        throw 'UDP probe did not round-trip.'
+    }
+
+    $clientTcp = [Net.Sockets.TcpClient]::new('127.0.0.1', $Port)
+    $clientReader = [IO.StreamReader]::new($clientTcp.GetStream())
+    $clientWriter = [IO.StreamWriter]::new($clientTcp.GetStream())
+    $clientWriter.NewLine = "`n"
+    Write-Control $clientWriter @{
+        action = 'join_room'
+        protocol = 1
+        roomId = $created.roomId
+        nickname = 'Smoke Client'
+        netId = '4242424242'
+        modVersion = '1.1.0'
+    }
+    $joined = Read-Control $clientReader
+    if (-not $joined.ok) { throw "Join failed: $($joined.error)" }
+
+    $clientUdp = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 0))
+    $clientToken = Decode-Token $joined.clientToken
+    $payload = [byte[]](1, 7, 13, 21)
+    $dataBody = [byte[]]::new($clientToken.Length + $payload.Length)
+    [Array]::Copy($clientToken, 0, $dataBody, 0, $clientToken.Length)
+    [Array]::Copy($payload, 0, $dataBody, $clientToken.Length, $payload.Length)
+    $clientPacket = Bytes-Type 1 $dataBody
+    $null = $clientUdp.Send($clientPacket, $clientPacket.Length, '127.0.0.1', $Port)
+
+    $hostPacket = Receive-PacketType $hostUdp 5
+    if ($hostPacket[8] -ne 5) {
+        throw "Expected ServerHostData (5), got packet type $($hostPacket[8])."
+    }
+    $clientIdBytesBE = [byte[]]$hostPacket[9..12]
+    $forwardBody = [byte[]]::new(4 + $payload.Length)
+    [Array]::Copy($clientIdBytesBE, 0, $forwardBody, 0, 4)
+    [Array]::Copy($payload, 0, $forwardBody, 4, $payload.Length)
+    $forwardPacket = Bytes-Type 4 $forwardBody
+    $null = $hostUdp.Send($forwardPacket, $forwardPacket.Length, '127.0.0.1', $Port)
+
+    $returned = Receive-PacketType $clientUdp 2
+    if ($returned[8] -ne 2) {
+        throw "Expected ServerClientData (2), got packet type $($returned[8])."
+    }
+    $returnedPayload = $returned[25..($returned.Length - 1)]
+    if (($returnedPayload -join ',') -ne ($payload -join ',')) {
+        throw "Relay payload mismatch: $($returnedPayload -join ',')."
+    }
+
+    Start-Sleep -Seconds 2
+    $pausedState = Read-EventUntil $hostReader 'network_state' $true
+    if (-not $pausedState.paused) {
+        throw 'Server did not enter the paused state.'
+    }
+
+    $heartbeat = Bytes-Type 6 $clientToken
+    $null = $clientUdp.Send($heartbeat, $heartbeat.Length, '127.0.0.1', $Port)
+    $hostHeartbeat = Bytes-Type 8 $registerBody
+    $null = $hostUdp.Send($hostHeartbeat, $hostHeartbeat.Length, '127.0.0.1', $Port)
+    Start-Sleep -Milliseconds 700
+    $resumedState = Read-EventUntil $hostReader 'network_state' $false
+    if ($resumedState.paused) {
+        throw 'Server did not leave the paused state.'
+    }
+
+    Write-Control $hostWriter @{ action = 'close_room'; hostToken = $created.hostToken }
+    $closed = Read-ControlUntil $hostReader 'close_room'
+    if (-not $closed.ok) { throw "Close failed: $($closed.error)" }
+
+    Write-Output 'PASS: room discovery, saved slots, TCP/UDP probe, relay traffic, pause/resume, and host close succeeded.'
+}
+finally {
+    if ($process -and -not $process.HasExited) {
+        $process.Kill($true)
+        $process.WaitForExit()
+    }
+}
+
