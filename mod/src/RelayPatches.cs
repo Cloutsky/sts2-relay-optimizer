@@ -13,35 +13,6 @@ namespace Sts2RelayOptimizer;
 
 internal static class RelayPatches
 {
-    [HarmonyPatch(typeof(NGame), "InitializePlatform")]
-    private static class SteamInitializationPatch
-    {
-        private static bool Prefix(NGame __instance, ref Task<bool> __result)
-        {
-            if (!RelayConfig.Enabled)
-            {
-                return true;
-            }
-
-            bool initialized = false;
-            try
-            {
-                initialized = SteamInitializer.Initialize(__instance);
-            }
-            catch (Exception error)
-            {
-                RelayLog.Warn($"Steam 初始化失败，联机优化继续使用本地平台：{error.Message}");
-            }
-
-            if (!initialized)
-            {
-                RelayLog.Warn("Steam 不可用；联机优化将使用“非正版玩家”默认昵称，但仍可通过服务器联机。");
-            }
-            __result = Task.FromResult(true);
-            return false;
-        }
-    }
-
     [HarmonyPatch(typeof(NetHostGameService), nameof(NetHostGameService.StartSteamHost))]
     private static class SteamHostToRelayPatch
     {

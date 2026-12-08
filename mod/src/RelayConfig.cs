@@ -134,7 +134,7 @@ internal static class RelayConfig
             {
             }
 
-            return "非正版玩家";
+            return "玩家";
         }
     }
 
@@ -238,7 +238,7 @@ internal static class RelayConfig
         catch
         {
         }
-        return "非正版玩家";
+        return "玩家";
     }
 
     public static string SanitizeNickname(string? value)

@@ -7,3 +7,6 @@ test-results/
 .vs/
 .vscode/
 .idea/
+diagnostic_probes/
+direct_ip_mod/
+staged_mods/

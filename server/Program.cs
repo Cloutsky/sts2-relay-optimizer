@@ -39,14 +39,14 @@ internal static class Program
 
         try
         {
-            RelayServer server = new(config);
+            WebRelayServer server = new(config);
             await server.RunAsync(cancellation.Token);
             return 0;
         }
         catch (SocketException error)
         {
-            Console.Error.WriteLine($"无法监听 TCP/UDP {config.ListenPort}：{error.Message}");
-            Console.Error.WriteLine("请确认端口未被占用，且 TCP 与 UDP 均已放行。");
+            Console.Error.WriteLine($"无法监听 HTTP/UDP {config.ListenPort}：{error.Message}");
+            Console.Error.WriteLine("请确认 HTTP 控制端口和 UDP 中转端口均已放行。");
             return 1;
         }
         catch (Exception error)

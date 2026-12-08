@@ -364,7 +364,7 @@ internal static class RelaySettingsUi
         }
 
         error.Text = string.Empty;
-        status.Text = "正在测试 TCP 房间目录和 UDP 转发端口...";
+        status.Text = "正在测试 HTTP 控制面与 ENet 中继配置...";
         status.Modulate = new Color(0.85f, 0.85f, 0.85f);
         testButton.Disabled = true;
         try

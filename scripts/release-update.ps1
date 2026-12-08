@@ -134,6 +134,9 @@ function Update-ManifestVersion {
     )
 
     $text = [IO.File]::ReadAllText($Path)
+    if ($text -match ('"version"\s*:\s*"' + [regex]::Escape($Version) + '"')) {
+        return
+    }
     $updated = [regex]::Replace(
         $text,
         '("version"\s*:\s*")[^"]+(")',

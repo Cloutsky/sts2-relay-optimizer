@@ -151,7 +151,6 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
         _nickname = nickname;
         _netService = netService;
         _serverUdp = new UdpClient(AddressFamily.InterNetwork);
-        _serverUdp.Connect(serverHost, serverPort);
     }
 
     public static RelayHostRuntime? Active => _active;
@@ -267,7 +266,7 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
                 () => new JsonObject
                 {
                     ["action"] = "resume_host",
-                    ["protocol"] = 2,
+                    ["protocol"] = RelayBuildInfo.ProtocolVersion,
                     ["roomId"] = _roomId,
                     ["hostToken"] = RelayWire.TokenText(_hostToken)
                 },
@@ -275,6 +274,12 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
 
         _control = control;
         _roomId = RelayApi.ReadString(response, "roomId");
+        int relayPort = RelayApi.ReadInt(response, "relayPort", 0);
+        if (relayPort is < 1 or > 65535)
+        {
+            throw new InvalidDataException("服务器没有返回有效的 ENet 中继端口。");
+        }
+        _serverUdp.Connect(_serverHost, relayPort);
         if (!RelayWire.TryParseToken(
                 RelayApi.ReadString(response, "hostToken"),
                 RelayWire.HostTokenBytes,
@@ -792,8 +797,8 @@ internal sealed class RelayClientInitializer : IClientConnectionInitializer
             netService.Initialize(client, PlatformType.None);
             NetErrorInfo? result = await client.ConnectToHost(
                 _netId,
-                IPAddress.Loopback.ToString(),
-                runtime.LocalProxyPort,
+                runtime.RelayHost,
+                runtime.RelayPort,
                 cancelToken);
             if (result.HasValue)
             {
@@ -846,17 +851,9 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
     private readonly string _nickname;
     private readonly string? _rejoinToken;
     private readonly CancellationTokenSource _cts = new();
-    private readonly UdpClient _localProxy;
-    private readonly UdpClient _serverUdp;
-    private readonly SemaphoreSlim _udpSendLock = new(1, 1);
     private RelayControlConnection? _control;
     private byte[] _clientToken = Array.Empty<byte>();
-    private IPEndPoint? _gameEndpoint;
-    private Task? _receiveTask;
-    private Task? _localProxyTask;
-    private Task? _heartbeatTask;
     private INetClientGameService? _netService;
-    private long _lastHeartbeatTicks;
     private bool _serverPaused;
     private int _graceSeconds = 15;
     private int _disconnectRequested;
@@ -877,13 +874,11 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
         _netId = netId;
         _nickname = nickname;
         _rejoinToken = rejoinToken;
-        _localProxy = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
-        LocalProxyPort = (ushort)((IPEndPoint)_localProxy.Client.LocalEndPoint!).Port;
-        _serverUdp = new UdpClient(AddressFamily.InterNetwork);
-        _serverUdp.Connect(serverHost, serverPort);
+        RelayHost = serverHost;
     }
 
-    public ushort LocalProxyPort { get; }
+    public string RelayHost { get; }
+    public ushort RelayPort { get; private set; }
 
     public TimeSpan RejoinDelay { get; private set; }
 
@@ -939,12 +934,18 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
                 () => new JsonObject
                 {
                     ["action"] = "resume_client",
-                    ["protocol"] = 2,
+                    ["protocol"] = RelayBuildInfo.ProtocolVersion,
                     ["clientToken"] = RelayWire.TokenText(_clientToken)
                 },
                 cancellationToken);
 
         _control = control;
+        int relayPortValue = RelayApi.ReadInt(response, "relayPort", 0);
+        if (relayPortValue is < 1 or > 65535)
+        {
+            throw new InvalidDataException("服务器没有返回有效的 ENet 中继端口。");
+        }
+        RelayPort = (ushort)relayPortValue;
         RejoinDelay = TimeSpan.FromMilliseconds(Math.Clamp(
             RelayApi.ReadInt(response, "rejoinDelayMilliseconds", 0),
             0,
@@ -979,10 +980,6 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
         RelayNameDirectory.Register(_netId, _nickname);
         _control.EventReceived += HandleControlEvent;
         _control.ResumeRejected += HandleResumeRejected;
-        Interlocked.Exchange(ref _lastHeartbeatTicks, DateTime.UtcNow.Ticks);
-        _receiveTask = Task.Run(() => ReceiveServerLoopAsync(_cts.Token));
-        _localProxyTask = Task.Run(() => LocalProxyLoopAsync(_cts.Token));
-        _heartbeatTask = Task.Run(() => HeartbeatLoopAsync(_cts.Token));
     }
 
     public void AttachNetService(INetClientGameService netService)
@@ -1106,158 +1103,6 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
         ScheduleGameDisconnect(reason);
     }
 
-    private async Task ReceiveServerLoopAsync(CancellationToken cancellationToken)
-    {
-        while (!cancellationToken.IsCancellationRequested)
-        {
-            try
-            {
-                UdpReceiveResult result = await _serverUdp.ReceiveAsync(cancellationToken);
-                if (!RelayWire.TryParse(result.Buffer, out RelayPacket packet))
-                {
-                    continue;
-                }
-
-                if (packet.Type == RelayPacketType.ServerClientData &&
-                    packet.Token.SequenceEqual(_clientToken))
-                {
-                    IPEndPoint? gameEndpoint = _gameEndpoint;
-                    if (gameEndpoint != null)
-                    {
-                        await _localProxy.SendAsync(
-                            packet.Payload,
-                            packet.Payload.Length,
-                            gameEndpoint);
-                    }
-                }
-                else if (packet.Type == RelayPacketType.ServerClientHeartbeat &&
-                         packet.Token.SequenceEqual(_clientToken))
-                {
-                    Interlocked.Exchange(ref _lastHeartbeatTicks, DateTime.UtcNow.Ticks);
-                    if (!_serverPaused)
-                    {
-                        RelayNetworkPause.Set(false);
-                    }
-                }
-                else if (packet.Type == RelayPacketType.ControlEvent)
-                {
-                    DispatchUdpControlEvent(packet.Payload);
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-            catch (ObjectDisposedException)
-            {
-                break;
-            }
-            catch (Exception error)
-            {
-                RelayLog.Warn($"玩家中转接收失败：{error.Message}");
-            }
-        }
-    }
-
-    private void DispatchUdpControlEvent(byte[] payload)
-    {
-        try
-        {
-            using JsonDocument document = JsonDocument.Parse(payload);
-            if (document.RootElement.ValueKind == JsonValueKind.Object)
-            {
-                HandleControlEvent(document.RootElement.Clone());
-            }
-        }
-        catch (JsonException error)
-        {
-            RelayLog.Warn($"玩家收到无效的中转控制事件：{error.Message}");
-        }
-    }
-
-    private async Task HeartbeatLoopAsync(CancellationToken cancellationToken)
-    {
-        while (!cancellationToken.IsCancellationRequested)
-        {
-            try
-            {
-                await _udpSendLock.WaitAsync(cancellationToken);
-                try
-                {
-                    byte[] heartbeat = RelayWire.ClientHeartbeat(_clientToken);
-                    await _serverUdp.SendAsync(heartbeat.AsMemory(), cancellationToken);
-                }
-                finally
-                {
-                    _udpSendLock.Release();
-                }
-
-                DateTime lastAck = new(Interlocked.Read(ref _lastHeartbeatTicks), DateTimeKind.Utc);
-                double missingMilliseconds = (DateTime.UtcNow - lastAck).TotalMilliseconds;
-                if (missingMilliseconds > 1500 && !_serverPaused)
-                {
-                    RelayNetworkPause.Set(true, "正在重连联机服务器");
-                }
-                if (missingMilliseconds > (_graceSeconds + 3) * 1000.0)
-                {
-                    ScheduleTerminalDisconnect(NetError.Timeout);
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-            catch (Exception error)
-            {
-                RelayNetworkPause.Set(true, "正在重连联机服务器");
-                RelayLog.Warn($"玩家中转心跳失败：{error.Message}");
-            }
-
-            try
-            {
-                await Task.Delay(500, cancellationToken);
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-        }
-    }
-
-    private async Task LocalProxyLoopAsync(CancellationToken cancellationToken)
-    {
-        while (!cancellationToken.IsCancellationRequested)
-        {
-            try
-            {
-                UdpReceiveResult result = await _localProxy.ReceiveAsync(cancellationToken);
-                _gameEndpoint = result.RemoteEndPoint;
-                byte[] packet = RelayWire.ClientData(_clientToken, result.Buffer);
-                await _udpSendLock.WaitAsync(cancellationToken);
-                try
-                {
-                    await _serverUdp.SendAsync(packet.AsMemory(), cancellationToken);
-                }
-                finally
-                {
-                    _udpSendLock.Release();
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-            catch (ObjectDisposedException)
-            {
-                break;
-            }
-            catch (Exception error)
-            {
-                RelayLog.Warn($"玩家本地中转失败：{error.Message}");
-            }
-        }
-    }
-
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
@@ -1292,16 +1137,10 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
             _control.ResumeRejected -= HandleResumeRejected;
         }
         RelayNetworkPause.Reset();
-        _localProxy.Dispose();
-        _serverUdp.Dispose();
-        await BestEffortAsync(_receiveTask);
-        await BestEffortAsync(_localProxyTask);
-        await BestEffortAsync(_heartbeatTask);
         if (_control != null)
         {
             await _control.DisposeAsync();
         }
-        _udpSendLock.Dispose();
         _cts.Dispose();
         if (_sessionBegun)
         {
