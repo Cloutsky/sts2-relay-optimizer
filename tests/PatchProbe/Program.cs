@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
 
 if (args.Length < 2)
@@ -85,6 +86,178 @@ try
     Type playerType = game.GetType(
         "MegaCrit.Sts2.Core.Entities.Players.Player",
         throwOnError: true)!;
+    Type creatureType = game.GetType(
+        "MegaCrit.Sts2.Core.Entities.Creatures.Creature",
+        throwOnError: true)!;
+    FieldInfo playerCreatureField = playerType.GetField(
+        "<Creature>k__BackingField",
+        BindingFlags.Instance | BindingFlags.NonPublic) ??
+        throw new MissingFieldException(
+            playerType.FullName,
+            "<Creature>k__BackingField");
+    object CreateProbePlayer(int currentHp)
+    {
+        object player = RuntimeHelpers.GetUninitializedObject(playerType);
+        object creature = Activator.CreateInstance(
+            creatureType,
+            BindingFlags.Instance | BindingFlags.Public |
+                BindingFlags.NonPublic,
+            binder: null,
+            args: new object[] { player, currentHp, Math.Max(1, currentHp) },
+            culture: null)!;
+        playerCreatureField.SetValue(player, creature);
+        return player;
+    }
+
+    object alivePlayer = CreateProbePlayer(10);
+    object firstDeadPlayer = CreateProbePlayer(0);
+    object secondDeadPlayer = CreateProbePlayer(0);
+    Array deadTurnPlayers = Array.CreateInstance(playerType, 3);
+    deadTurnPlayers.SetValue(alivePlayer, 0);
+    deadTurnPlayers.SetValue(firstDeadPlayer, 1);
+    deadTurnPlayers.SetValue(secondDeadPlayer, 2);
+    Type playerSetType = typeof(HashSet<>).MakeGenericType(playerType);
+    MethodInfo addPlayerToSet = playerSetType.GetMethod("Add")!;
+    MethodInfo containsPlayer =
+        playerSetType.GetMethod("Contains")!;
+    Type forcedTurnEndStateType = mod.GetType(
+        "Sts2RelayOptimizer.ForcedTurnEndState",
+        throwOnError: true)!;
+    MethodInfo addDeadPlayers = forcedTurnEndStateType.GetMethod(
+        "AddDeadPlayersToEndTurnSets",
+        BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)!;
+    object readyToEndTurn = Activator.CreateInstance(playerSetType)!;
+    object cannotUnEndTurn = Activator.CreateInstance(playerSetType)!;
+    addPlayerToSet.Invoke(readyToEndTurn, new[] { alivePlayer });
+    int synchronizedDeadPlayers = (int)addDeadPlayers.Invoke(
+        null,
+        new[]
+        {
+            deadTurnPlayers,
+            readyToEndTurn,
+            cannotUnEndTurn,
+            null
+        })!;
+    object readyWithExcludedDeadPlayer =
+        Activator.CreateInstance(playerSetType)!;
+    object cannotUnEndWithExcludedDeadPlayer =
+        Activator.CreateInstance(playerSetType)!;
+    addPlayerToSet.Invoke(
+        readyWithExcludedDeadPlayer,
+        new[] { alivePlayer });
+    int synchronizedAfterExclusion = (int)addDeadPlayers.Invoke(
+        null,
+        new[]
+        {
+            deadTurnPlayers,
+            readyWithExcludedDeadPlayer,
+            cannotUnEndWithExcludedDeadPlayer,
+            firstDeadPlayer
+        })!;
+    bool deadEndTurnStateSynchronized =
+        synchronizedDeadPlayers == 2 &&
+        (bool)containsPlayer.Invoke(
+            readyToEndTurn,
+            new[] { firstDeadPlayer })! &&
+        (bool)containsPlayer.Invoke(
+            readyToEndTurn,
+            new[] { secondDeadPlayer })! &&
+        (bool)containsPlayer.Invoke(
+            cannotUnEndTurn,
+            new[] { firstDeadPlayer })! &&
+        (bool)containsPlayer.Invoke(
+            cannotUnEndTurn,
+            new[] { secondDeadPlayer })! &&
+        !(bool)containsPlayer.Invoke(
+            cannotUnEndTurn,
+            new[] { alivePlayer })! &&
+        synchronizedAfterExclusion == 1 &&
+        !(bool)containsPlayer.Invoke(
+            readyWithExcludedDeadPlayer,
+            new[] { firstDeadPlayer })! &&
+        (bool)containsPlayer.Invoke(
+            readyWithExcludedDeadPlayer,
+            new[] { secondDeadPlayer })!;
+    FieldInfo combatTurnStateField = combatManagerType.GetField(
+        "_turnState",
+        BindingFlags.Instance | BindingFlags.NonPublic)!;
+    FieldInfo combatAlliesField = combatStateType.GetField(
+        "_allies",
+        BindingFlags.Instance | BindingFlags.NonPublic)!;
+    object combatManager = combatManagerType
+        .GetProperty("Instance")!.GetValue(null)!;
+    object? originalTurnState =
+        combatTurnStateField.GetValue(combatManager);
+    bool liveDeadEndTurnStateSynchronized;
+    try
+    {
+        object combatState = Activator.CreateInstance(
+            combatStateType,
+            BindingFlags.Instance | BindingFlags.Public |
+                BindingFlags.NonPublic,
+            binder: null,
+            args: new object?[] { null, null, null, null, null, null },
+            culture: null)!;
+        System.Collections.IList allies =
+            (System.Collections.IList)combatAlliesField.GetValue(combatState)!;
+        foreach (object player in deadTurnPlayers)
+        {
+            allies.Add(playerCreatureField.GetValue(player)!);
+        }
+
+        Type combatTurnStateType = combatTurnStateField.FieldType;
+        object turnState = Activator.CreateInstance(
+            combatTurnStateType,
+            BindingFlags.Instance | BindingFlags.Public |
+                BindingFlags.NonPublic,
+            binder: null,
+            args: new[] { combatState },
+            culture: null)!;
+        combatTurnStateType.GetProperty("IsInProgress")!
+            .SetValue(turnState, true);
+        combatTurnStateField.SetValue(combatManager, turnState);
+
+        MethodInfo synchronizeDeadPlayers =
+            forcedTurnEndStateType.GetMethod(
+                "SynchronizeDeadPlayers",
+                BindingFlags.Static | BindingFlags.Public |
+                    BindingFlags.NonPublic)!;
+        int liveSynchronizedCount = (int)synchronizeDeadPlayers.Invoke(
+            null,
+            new[] { combatManager, alivePlayer })!;
+        int repeatedSynchronizedCount =
+            (int)synchronizeDeadPlayers.Invoke(
+                null,
+                new[] { combatManager, alivePlayer })!;
+        object liveReadyToEndTurn =
+            combatTurnStateType.GetProperty("PlayersReadyToEndTurn")!
+                .GetValue(turnState)!;
+        object liveCannotUnEndTurn =
+            combatTurnStateType.GetProperty("PlayersThatCannotUnEndTurn")!
+                .GetValue(turnState)!;
+        liveDeadEndTurnStateSynchronized =
+            liveSynchronizedCount == 2 &&
+            repeatedSynchronizedCount == 0 &&
+            (bool)containsPlayer.Invoke(
+                liveReadyToEndTurn,
+                new[] { firstDeadPlayer })! &&
+            (bool)containsPlayer.Invoke(
+                liveReadyToEndTurn,
+                new[] { secondDeadPlayer })! &&
+            (bool)containsPlayer.Invoke(
+                liveCannotUnEndTurn,
+                new[] { firstDeadPlayer })! &&
+            (bool)containsPlayer.Invoke(
+                liveCannotUnEndTurn,
+                new[] { secondDeadPlayer })! &&
+            !(bool)containsPlayer.Invoke(
+                liveCannotUnEndTurn,
+                new[] { alivePlayer })!;
+    }
+    finally
+    {
+        combatTurnStateField.SetValue(combatManager, originalTurnState);
+    }
     Type abstractRoomType = game.GetType(
         "MegaCrit.Sts2.Core.Rooms.AbstractRoom",
         throwOnError: true)!;
@@ -393,6 +566,7 @@ try
         $"target methods patched={patchedMethods.Length}; " +
         $"forced-end-turn={forcedEndTurnPatched}; " +
         $"end-turn-state={endTurnStatePatched}; " +
+        $"dead-end-turn-sync={deadEndTurnStateSynchronized && liveDeadEndTurnStateSynchronized}; " +
         $"running-join={runningJoinPatched}; " +
         $"rejoin-snapshot={rejoinSnapshotPatched}; " +
         $"run-lobby-rejoin={runLobbyRejoinPatched}; " +
@@ -408,6 +582,8 @@ try
     return patchedMethods.Length > 0 &&
         forcedEndTurnPatched &&
         endTurnStatePatched &&
+        deadEndTurnStateSynchronized &&
+        liveDeadEndTurnStateSynchronized &&
         runningJoinPatched &&
         rejoinSnapshotPatched &&
         runLobbyRejoinPatched &&

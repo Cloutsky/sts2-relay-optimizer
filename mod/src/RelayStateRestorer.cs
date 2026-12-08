@@ -781,6 +781,15 @@ internal static class RelayStateRestorer
             throw new InvalidDataException(
                 $"结束回合状态恢复校验失败：{actualFingerprint} != {resume.turnControlFingerprint}");
         }
+        int synchronizedDeadPlayers =
+            ForcedTurnEndState.SynchronizeDeadPlayers(
+                CombatManager.Instance,
+                currentPlayer: null);
+        if (synchronizedDeadPlayers > 0)
+        {
+            RelayLog.Info(
+                $"重连恢复时已补齐死亡玩家的结束回合状态：{synchronizedDeadPlayers} 人。");
+        }
         RelayLog.Info(
             $"恢复结束回合状态：已结束 [{string.Join(",", resume.readyToEndTurn ?? new())}]，本地玩家 {localPlayer?.NetId.ToString() ?? "未知"}。");
         NCombatRoom? room = NCombatRoom.Instance;

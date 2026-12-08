@@ -1,4 +1,6 @@
 using System.Runtime.CompilerServices;
+using System.Reflection;
+using System.Threading;
 using System.Threading.Tasks;
 using HarmonyLib;
 using MegaCrit.Sts2.Core.Combat;
@@ -60,11 +62,36 @@ internal static class ForcedTurnEndCompatibilityPatches
     [HarmonyPatch(typeof(CombatManager), nameof(CombatManager.SetReadyToEndTurn))]
     private static class PreserveForcedEndTurnPatch
     {
-        private static void Prefix(Player player, ref bool canBackOut)
+        private static void Prefix(
+            Player player,
+            ref bool canBackOut,
+            out int __state)
         {
+            if (player.Creature.IsDead)
+            {
+                canBackOut = false;
+            }
+
+            __state = ForcedTurnEndState.SynchronizeDeadPlayers(
+                CombatManager.Instance,
+                player);
+            if (__state > 0)
+            {
+                RelayLog.Info(
+                    $"已补齐死亡玩家的结束回合状态：玩家 {player.NetId}，补齐 {__state} 人。");
+            }
+
             if (ForcedTurnEndState.IsForcedCurrentTurn(player))
             {
                 canBackOut = false;
+            }
+        }
+
+        private static void Postfix(int __state)
+        {
+            if (__state > 0)
+            {
+                RelayStateRestorer.CompletePendingEndTurnSignalIfReady();
             }
         }
     }
@@ -88,6 +115,15 @@ internal static class ForcedTurnEndCompatibilityPatches
 internal static class ForcedTurnEndState
 {
     private static readonly object Sync = new();
+    private static readonly FieldInfo? CombatTurnStateField =
+        AccessTools.Field(typeof(CombatManager), "_turnState");
+    private static readonly PropertyInfo? ReadyLockProperty =
+        CombatTurnStateField?.FieldType.GetProperty("ReadyLock");
+    private static readonly PropertyInfo? PlayersReadyToEndTurnProperty =
+        CombatTurnStateField?.FieldType.GetProperty("PlayersReadyToEndTurn");
+    private static readonly PropertyInfo? PlayersThatCannotUnEndTurnProperty =
+        CombatTurnStateField?.FieldType.GetProperty(
+            "PlayersThatCannotUnEndTurn");
     private static readonly ConditionalWeakTable<Player, Marker> Markers = new();
     private static readonly ConditionalWeakTable<Player, Marker>.CreateValueCallback
         CreateMarker = _ => new Marker();
@@ -135,5 +171,57 @@ internal static class ForcedTurnEndState
                 marker.CombatId == CombatManager.Instance.CurrentCombatId &&
                 marker.TurnNumber == player.PlayerCombatState.TurnNumber;
         }
+    }
+
+    public static int SynchronizeDeadPlayers(
+        CombatManager manager,
+        Player? currentPlayer)
+    {
+        CombatState? combat = manager.DebugOnlyGetState();
+        object? turnState = CombatTurnStateField?.GetValue(manager);
+        if (!manager.IsInProgress ||
+            combat?.CurrentSide != CombatSide.Player ||
+            turnState == null ||
+            ReadyLockProperty?.GetValue(turnState) is not Lock readyLock ||
+            PlayersReadyToEndTurnProperty?.GetValue(turnState)
+                is not ISet<Player> readyToEndTurn ||
+            PlayersThatCannotUnEndTurnProperty?.GetValue(turnState)
+                is not ISet<Player> cannotUnEndTurn)
+        {
+            return 0;
+        }
+
+        using (readyLock.EnterScope())
+        {
+            return AddDeadPlayersToEndTurnSets(
+                combat.Players,
+                readyToEndTurn,
+                cannotUnEndTurn,
+                currentPlayer);
+        }
+    }
+
+    internal static int AddDeadPlayersToEndTurnSets(
+        IEnumerable<Player> players,
+        ISet<Player> readyToEndTurn,
+        ISet<Player> cannotUnEndTurn,
+        Player? excludedPlayer = null)
+    {
+        int synchronized = 0;
+        foreach (Player player in players)
+        {
+            if (ReferenceEquals(player, excludedPlayer) ||
+                !player.Creature.IsDead)
+            {
+                continue;
+            }
+
+            if (readyToEndTurn.Add(player))
+            {
+                synchronized++;
+            }
+            cannotUnEndTurn.Add(player);
+        }
+        return synchronized;
     }
 }
