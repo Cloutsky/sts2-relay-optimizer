@@ -1,6 +1,5 @@
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
-using System.Net;
-using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Security.Cryptography;
 using System.Text;
@@ -10,7 +9,6 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
@@ -18,7 +16,7 @@ namespace Sts2RelayServer;
 
 internal sealed class WebRelayServer
 {
-    private const int ProtocolVersion = 3;
+    private const int ProtocolVersion = 4;
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
@@ -27,18 +25,15 @@ internal sealed class WebRelayServer
     private sealed class Room
     {
         public required string RoomId { get; init; }
-        public required byte[] RoomToken { get; init; }
-        public required byte[] HostToken { get; init; }
+        public required string HostToken { get; init; }
         public required string RoomName { get; init; }
         public required string HostName { get; init; }
         public required int MaxPlayers { get; init; }
         public required string ModVersion { get; init; }
         public required List<SavedSlot> SavedSlots { get; init; }
-        public DateTime HostLastSeen { get; set; } = DateTime.UtcNow;
-        public IPEndPoint? HostEndpoint { get; set; }
         public ControlSession? HostControl { get; set; }
+        public DataSession? HostData { get; set; }
         public bool Started { get; set; }
-        public bool Paused { get; set; }
         public uint NextClientId { get; set; } = 1;
         public List<ClientState> Clients { get; } = new();
     }
@@ -50,13 +45,11 @@ internal sealed class WebRelayServer
         public required uint ClientId { get; init; }
         public required ulong NetId { get; init; }
         public required string Name { get; init; }
-        public required byte[] ClientToken { get; init; }
+        public required string ClientToken { get; init; }
         public required string RejoinToken { get; init; }
-        public required int RelayPort { get; init; }
-        public required ClientRelay Relay { get; init; }
         public DateTime LastSeen { get; set; } = DateTime.UtcNow;
-        public IPEndPoint? Endpoint { get; set; }
         public ControlSession? Control { get; set; }
+        public DataSession? Data { get; set; }
     }
 
     private sealed class ControlSession : IAsyncDisposable
@@ -114,113 +107,94 @@ internal sealed class WebRelayServer
         }
     }
 
-    private sealed class ClientRelay : IAsyncDisposable
+    private sealed class DataSession : IAsyncDisposable
     {
-        private readonly WebRelayServer _owner;
-        private readonly UdpClient _udp;
-        private readonly CancellationTokenSource _cts = new();
-        private readonly Task _loop;
-        public string RoomId { get; }
-        public uint ClientId { get; }
-        public int Port { get; }
+        private readonly SemaphoreSlim _sendLock = new(1, 1);
+        public required string Token { get; init; }
+        public required string Role { get; init; }
+        public required string RoomId { get; init; }
+        public required uint ClientId { get; init; }
+        public required ulong NetId { get; init; }
+        public WebSocket? Socket { get; set; }
 
-        public ClientRelay(
-            WebRelayServer owner,
-            string roomId,
-            uint clientId,
-            int port,
-            IPAddress bindAddress)
+        public async Task SendJsonAsync(JsonNode node, CancellationToken cancellationToken)
         {
-            _owner = owner;
-            RoomId = roomId;
-            ClientId = clientId;
-            Port = port;
-            _udp = new UdpClient(new IPEndPoint(bindAddress, port));
-            if (OperatingSystem.IsWindows())
-            {
-                const int sioUdpConnReset = unchecked((int)0x9800000C);
-                _udp.Client.IOControl(sioUdpConnReset, new byte[4], null);
-            }
-            _loop = Task.Run(() => RunAsync(_cts.Token));
+            byte[] bytes = Encoding.UTF8.GetBytes(node.ToJsonString(JsonOptions));
+            await SendAsync(bytes, WebSocketMessageType.Text, cancellationToken);
         }
 
-        public async Task SendToClientAsync(
-            IPEndPoint endpoint,
-            ReadOnlyMemory<byte> payload,
+        public async Task SendBinaryAsync(byte[] bytes, CancellationToken cancellationToken)
+        {
+            await SendAsync(bytes, WebSocketMessageType.Binary, cancellationToken);
+        }
+
+        private async Task SendAsync(
+            byte[] bytes,
+            WebSocketMessageType type,
             CancellationToken cancellationToken)
         {
-            await _udp.SendAsync(payload, endpoint, cancellationToken);
-        }
-
-        private async Task RunAsync(CancellationToken cancellationToken)
-        {
-            while (!cancellationToken.IsCancellationRequested)
+            WebSocket? socket = Socket;
+            if (socket == null || socket.State != WebSocketState.Open)
             {
-                try
-                {
-                    UdpReceiveResult result = await _udp.ReceiveAsync(cancellationToken);
-                    await _owner.HandleClientEnetDatagramAsync(
-                        RoomId,
-                        ClientId,
-                        result.RemoteEndPoint,
-                        result.Buffer,
-                        cancellationToken);
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
-                catch (ObjectDisposedException)
-                {
-                    break;
-                }
-                catch (Exception error)
-                {
-                    Console.WriteLine($"ENet relay port {Port} failed: {error.Message}");
-                }
+                return;
+            }
+            await _sendLock.WaitAsync(cancellationToken);
+            try
+            {
+                await socket.SendAsync(
+                    bytes.AsMemory(),
+                    type,
+                    endOfMessage: true,
+                    cancellationToken);
+            }
+            finally
+            {
+                _sendLock.Release();
             }
         }
 
         public async ValueTask DisposeAsync()
         {
-            _cts.Cancel();
+            _sendLock.Dispose();
+            WebSocket? socket = Socket;
+            Socket = null;
+            if (socket == null)
+            {
+                return;
+            }
             try
             {
-                await _loop;
+                if (socket.State == WebSocketState.Open)
+                {
+                    await socket.CloseAsync(
+                        WebSocketCloseStatus.NormalClosure,
+                        "server_closed",
+                        CancellationToken.None);
+                }
             }
             catch
             {
             }
-            _udp.Dispose();
-            _cts.Dispose();
+            socket.Dispose();
         }
     }
 
     private readonly ServerConfigData _config;
-    private readonly IPAddress _bindAddress;
+    private readonly System.Net.IPAddress _bindAddress;
     private readonly object _gate = new();
     private readonly Dictionary<string, Room> _roomsById = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ControlSession> _controls = new(StringComparer.Ordinal);
-    private readonly Dictionary<IPEndPoint, Room> _hostEndpointRooms = new();
-    private readonly HashSet<int> _relayPorts = new();
-    private readonly UdpClient _hostUdp;
+    private readonly Dictionary<string, DataSession> _dataSessions = new(StringComparer.Ordinal);
     private readonly CancellationTokenSource _cts = new();
     private WebApplication? _app;
-    private Task? _hostUdpLoop;
     private Task? _stateLoop;
 
     public WebRelayServer(ServerConfigData config)
     {
         _config = config;
-        _bindAddress = IPAddress.TryParse(config.BindAddress, out IPAddress? parsed)
+        _bindAddress = System.Net.IPAddress.TryParse(config.BindAddress, out System.Net.IPAddress? parsed)
             ? parsed
-            : IPAddress.Any;
-        _hostUdp = new UdpClient(new IPEndPoint(_bindAddress, config.ListenPort));
-        if (OperatingSystem.IsWindows())
-        {
-            const int sioUdpConnReset = unchecked((int)0x9800000C);
-            _hostUdp.Client.IOControl(sioUdpConnReset, new byte[4], null);
-        }
+            : System.Net.IPAddress.Any;
     }
 
     public async Task RunAsync(CancellationToken externalCancellation)
@@ -239,16 +213,17 @@ internal sealed class WebRelayServer
         {
             ok = true,
             protocol = ProtocolVersion,
+            transport = "websocket",
             roomCount = SnapshotRoomCount()
         }));
         _app.MapPost("/api/control", (Delegate)HandleHttpControlAsync);
         _app.Map("/ws/control", HandleControlWebSocketAsync);
+        _app.Map("/ws/data", HandleDataWebSocketAsync);
         await _app.StartAsync(_cts.Token);
-        _hostUdpLoop = Task.Run(() => HostUdpLoopAsync(_cts.Token));
         _stateLoop = Task.Run(() => StateLoopAsync(_cts.Token));
 
-        Console.WriteLine($"联机服务器已启动：HTTP {_config.BindAddress}:{_config.ListenPort}");
-        Console.WriteLine($"ENet 端口范围：{_config.RelayPortStart}-{_config.RelayPortEnd}");
+        Console.WriteLine($"联机服务器已启动：HTTP/WebSocket {_config.BindAddress}:{_config.ListenPort}");
+        Console.WriteLine("游戏数据传输：WebSocket");
         Console.WriteLine($"断线宽限：{_config.GraceSeconds} 秒；重连席位：{_config.RejoinReservationSeconds} 秒");
         Console.WriteLine("按 Ctrl+C 停止。");
         try
@@ -266,26 +241,21 @@ internal sealed class WebRelayServer
                 await _app.StopAsync(CancellationToken.None);
                 await _app.DisposeAsync();
             }
-            _hostUdp.Dispose();
-            await BestEffortAsync(_hostUdpLoop);
             await BestEffortAsync(_stateLoop);
-            List<ClientRelay> relays;
             List<ControlSession> controls;
+            List<DataSession> data;
             lock (_gate)
             {
-                relays = _roomsById.Values
-                    .SelectMany(room => room.Clients)
-                    .Select(client => client.Relay)
-                    .ToList();
                 controls = _controls.Values.Distinct().ToList();
+                data = _dataSessions.Values.Distinct().ToList();
             }
-            foreach (ClientRelay relay in relays)
+            foreach (DataSession session in data)
             {
-                await relay.DisposeAsync();
+                await session.DisposeAsync();
             }
-            foreach (ControlSession control in controls)
+            foreach (ControlSession session in controls)
             {
-                await control.DisposeAsync();
+                await session.DisposeAsync();
             }
             Console.WriteLine("服务器已停止。");
         }
@@ -325,6 +295,32 @@ internal sealed class WebRelayServer
         }
     }
 
+    private async Task<JsonObject> HandleControlRequestAsync(
+        JsonObject request,
+        CancellationToken cancellationToken)
+    {
+        string action = ReadString(request, "action");
+        return action switch
+        {
+            "list_rooms" => ListRooms(),
+            "create_room" => await CreateRoomAsync(request, cancellationToken),
+            "join_room" => JoinRoom(request),
+            "resume_host" => ResumeHost(request),
+            "resume_client" => ResumeClient(request),
+            "leave_room" => LeaveRoom(request),
+            "close_room" => CloseRoom(request),
+            "set_started" => SetStarted(request),
+            "ping" => new JsonObject
+            {
+                ["ok"] = true,
+                ["action"] = "ping",
+                ["protocol"] = ProtocolVersion,
+                ["transport"] = "websocket"
+            },
+            _ => Error("未知操作", "unknown_action")
+        };
+    }
+
     private async Task HandleControlWebSocketAsync(HttpContext context)
     {
         if (!context.WebSockets.IsWebSocketRequest)
@@ -347,31 +343,18 @@ internal sealed class WebRelayServer
         using WebSocket socket = await context.WebSockets.AcceptWebSocketAsync();
         control.Socket = socket;
         await SendCurrentStateAsync(control, _cts.Token);
-        byte[] buffer = new byte[16384];
-        using MemoryStream message = new();
-        while (!_cts.IsCancellationRequested &&
-               socket.State == WebSocketState.Open)
+        while (!_cts.IsCancellationRequested && socket.State == WebSocketState.Open)
         {
-            ValueWebSocketReceiveResult result;
-            try
-            {
-                result = await socket.ReceiveAsync(buffer.AsMemory(), _cts.Token);
-            }
-            catch
+            (WebSocketMessageType type, byte[] payload) =
+                await ReceiveMessageAsync(socket, _cts.Token);
+            if (type == WebSocketMessageType.Close)
             {
                 break;
             }
-            if (result.MessageType == WebSocketMessageType.Close)
-            {
-                break;
-            }
-            message.Write(buffer, 0, result.Count);
-            if (!result.EndOfMessage)
+            if (type != WebSocketMessageType.Text)
             {
                 continue;
             }
-            byte[] payload = message.GetBuffer().AsSpan(0, (int)message.Length).ToArray();
-            message.SetLength(0);
             try
             {
                 if (JsonNode.Parse(payload) is JsonObject request)
@@ -385,38 +368,15 @@ internal sealed class WebRelayServer
             }
             catch (Exception error)
             {
-                await control.SendAsync(Error("请求失败", "bad_request", error.Message), _cts.Token);
+                await control.SendAsync(
+                    Error("请求失败", "bad_request", error.Message),
+                    _cts.Token);
             }
         }
         if (ReferenceEquals(control.Socket, socket))
         {
             control.Socket = null;
         }
-    }
-
-    private async Task<JsonObject> HandleControlRequestAsync(
-        JsonObject request,
-        CancellationToken cancellationToken)
-    {
-        string action = ReadString(request, "action");
-        return action switch
-        {
-            "list_rooms" => ListRooms(request),
-            "create_room" => await CreateRoomAsync(request, cancellationToken),
-            "join_room" => JoinRoomAsync(request),
-            "resume_host" => ResumeHostAsync(request),
-            "resume_client" => ResumeClientAsync(request),
-            "leave_room" => LeaveRoom(request),
-            "close_room" => CloseRoom(request),
-            "set_started" => SetStarted(request),
-            "ping" => new JsonObject
-            {
-                ["ok"] = true,
-                ["action"] = "ping",
-                ["protocol"] = ProtocolVersion
-            },
-            _ => Error("未知操作", "unknown_action")
-        };
     }
 
     private async Task<JsonObject> HandleWebSocketControlAsync(
@@ -435,7 +395,6 @@ internal sealed class WebRelayServer
             JsonObject response = action == "leave_room"
                 ? LeaveRoom(request)
                 : CloseRoom(request);
-            await BroadcastRoomClosedIfNeeded(control.RoomId, cancellationToken);
             return response;
         }
         return new JsonObject
@@ -445,7 +404,267 @@ internal sealed class WebRelayServer
         };
     }
 
-    private JsonObject ListRooms(JsonObject request)
+    private async Task HandleDataWebSocketAsync(HttpContext context)
+    {
+        if (!context.WebSockets.IsWebSocketRequest)
+        {
+            context.Response.StatusCode = StatusCodes.Status400BadRequest;
+            return;
+        }
+        string token = context.Request.Query["token"].ToString();
+        ControlSession? control;
+        lock (_gate)
+        {
+            _controls.TryGetValue(token, out control);
+        }
+        if (control == null)
+        {
+            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+            return;
+        }
+
+        Room? room;
+        ClientState? client = null;
+        lock (_gate)
+        {
+            _roomsById.TryGetValue(control.RoomId, out room);
+            if (room != null && control.Role == "client")
+            {
+                client = room.Clients.FirstOrDefault(item =>
+                    item.ClientId == control.ClientId);
+            }
+        }
+        if (room == null || (control.Role == "client" && client == null))
+        {
+            context.Response.StatusCode = StatusCodes.Status404NotFound;
+            return;
+        }
+
+        using WebSocket socket = await context.WebSockets.AcceptWebSocketAsync();
+        DataSession session = new()
+        {
+            Token = token,
+            Role = control.Role,
+            RoomId = room.RoomId,
+            ClientId = control.ClientId,
+            NetId = client?.NetId ?? 1,
+            Socket = socket
+        };
+        DataSession? replaced = null;
+        lock (_gate)
+        {
+            _dataSessions.TryGetValue(token, out replaced);
+            _dataSessions[token] = session;
+            if (control.Role == "host")
+            {
+                replaced ??= room.HostData;
+                room.HostData = session;
+            }
+            else if (client != null)
+            {
+                replaced ??= client.Data;
+                client.Data = session;
+                client.LastSeen = DateTime.UtcNow;
+            }
+        }
+        if (replaced != null && !ReferenceEquals(replaced, session))
+        {
+            _ = replaced.DisposeAsync();
+        }
+
+        if (control.Role == "host")
+        {
+            await SendHostDataRosterAsync(room, session, _cts.Token);
+        }
+        else if (client != null)
+        {
+            await NotifyHostPeerAsync(
+                room,
+                "peer_connected",
+                client.NetId,
+                client.Name,
+                _cts.Token);
+            await session.SendJsonAsync(new JsonObject
+            {
+                ["event"] = "data_ready",
+                ["hostNetId"] = "1"
+            }, _cts.Token);
+        }
+
+        try
+        {
+            while (!_cts.IsCancellationRequested && socket.State == WebSocketState.Open)
+            {
+                (WebSocketMessageType type, byte[] payload) =
+                    await ReceiveMessageAsync(socket, _cts.Token);
+                if (type == WebSocketMessageType.Close)
+                {
+                    break;
+                }
+                if (type == WebSocketMessageType.Binary)
+                {
+                    await RouteDataAsync(session, payload, _cts.Token);
+                    if (control.Role == "client" && client != null)
+                    {
+                        client.LastSeen = DateTime.UtcNow;
+                    }
+                }
+                else if (type == WebSocketMessageType.Text &&
+                         control.Role == "host")
+                {
+                    await HandleHostDataEventAsync(room, payload, _cts.Token);
+                }
+            }
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                if (_dataSessions.TryGetValue(token, out DataSession? current) &&
+                    ReferenceEquals(current, session))
+                {
+                    _dataSessions.Remove(token);
+                }
+                if (control.Role == "host" && ReferenceEquals(room.HostData, session))
+                {
+                    room.HostData = null;
+                }
+                if (client != null && ReferenceEquals(client.Data, session))
+                {
+                    client.Data = null;
+                }
+            }
+            if (client != null)
+            {
+                await NotifyHostPeerAsync(
+                    room,
+                    "peer_disconnected",
+                    client.NetId,
+                    client.Name,
+                    CancellationToken.None);
+            }
+        }
+    }
+
+    private async Task RouteDataAsync(
+        DataSession sender,
+        byte[] payload,
+        CancellationToken cancellationToken)
+    {
+        Room? room;
+        lock (_gate)
+        {
+            _roomsById.TryGetValue(sender.RoomId, out room);
+        }
+        if (room == null)
+        {
+            return;
+        }
+
+        if (sender.Role == "client")
+        {
+            DataSession? host = room.HostData;
+            if (host == null)
+            {
+                return;
+            }
+            byte[] forwarded = new byte[8 + payload.Length];
+            BinaryPrimitives.WriteUInt64BigEndian(forwarded, sender.NetId);
+            Buffer.BlockCopy(payload, 0, forwarded, 8, payload.Length);
+            await host.SendBinaryAsync(forwarded, cancellationToken);
+            return;
+        }
+
+        if (payload.Length < 8)
+        {
+            return;
+        }
+        ulong targetNetId = BinaryPrimitives.ReadUInt64BigEndian(payload);
+        ClientState? target;
+        lock (_gate)
+        {
+            target = room.Clients.FirstOrDefault(client =>
+                client.NetId == targetNetId && client.Data != null);
+        }
+        if (target?.Data == null)
+        {
+            return;
+        }
+        byte[] forwardedToClient = payload.ToArray();
+        BinaryPrimitives.WriteUInt64BigEndian(forwardedToClient, 1);
+        await target.Data.SendBinaryAsync(forwardedToClient, cancellationToken);
+    }
+
+    private async Task HandleHostDataEventAsync(
+        Room room,
+        byte[] payload,
+        CancellationToken cancellationToken)
+    {
+        using JsonDocument document = JsonDocument.Parse(payload);
+        JsonElement root = document.RootElement;
+        if (root.TryGetProperty("event", out JsonElement eventValue) &&
+            eventValue.GetString() == "disconnect_peer" &&
+            ulong.TryParse(
+                root.TryGetProperty("netId", out JsonElement netIdValue)
+                    ? netIdValue.GetString()
+                    : null,
+                out ulong netId))
+        {
+            ClientState? client;
+            lock (_gate)
+            {
+                client = room.Clients.FirstOrDefault(candidate =>
+                    candidate.NetId == netId);
+            }
+            if (client?.Data != null)
+            {
+                await client.Data.DisposeAsync();
+            }
+        }
+    }
+
+    private async Task SendHostDataRosterAsync(
+        Room room,
+        DataSession host,
+        CancellationToken cancellationToken)
+    {
+        List<ClientState> clients;
+        lock (_gate)
+        {
+            clients = room.Clients.Where(client => client.Data != null).ToList();
+        }
+        foreach (ClientState client in clients)
+        {
+            await host.SendJsonAsync(new JsonObject
+            {
+                ["event"] = "peer_connected",
+                ["netId"] = client.NetId.ToString(),
+                ["name"] = client.Name
+            }, cancellationToken);
+        }
+    }
+
+    private async Task NotifyHostPeerAsync(
+        Room room,
+        string eventName,
+        ulong netId,
+        string name,
+        CancellationToken cancellationToken)
+    {
+        DataSession? host = room.HostData;
+        if (host == null)
+        {
+            return;
+        }
+        await host.SendJsonAsync(new JsonObject
+        {
+            ["event"] = eventName,
+            ["netId"] = netId.ToString(),
+            ["name"] = name
+        }, cancellationToken);
+    }
+
+    private JsonObject ListRooms()
     {
         lock (_gate)
         {
@@ -454,6 +673,7 @@ internal sealed class WebRelayServer
                 ["ok"] = true,
                 ["action"] = "list_rooms",
                 ["protocol"] = ProtocolVersion,
+                ["transport"] = "websocket",
                 ["rooms"] = new JsonArray(_roomsById.Values.Select(BuildRoomSummary).ToArray())
             };
         }
@@ -480,12 +700,10 @@ internal sealed class WebRelayServer
             {
                 return Error("服务器房间数量已满", "server_full");
             }
-            byte[] roomToken = RelayWire.NewToken(RelayWire.TokenBytes);
             room = new Room
             {
-                RoomId = RelayWire.TokenText(roomToken),
-                RoomToken = roomToken,
-                HostToken = RelayWire.NewToken(RelayWire.HostTokenBytes),
+                RoomId = NewToken(24),
+                HostToken = NewToken(32),
                 RoomName = SanitizeName(ReadString(request, "roomName")),
                 HostName = nickname,
                 MaxPlayers = Math.Clamp(ReadInt(request, "maxPlayers", 4), 2, 8),
@@ -497,86 +715,129 @@ internal sealed class WebRelayServer
 
         ControlSession control = NewControl("host", room.RoomId, 0);
         room.HostControl = control;
-        await SendInitialHostStateAsync(room, cancellationToken);
+        await SendRosterAsync(room.RoomId, cancellationToken);
         return new JsonObject
         {
             ["ok"] = true,
             ["action"] = "create_room",
             ["protocol"] = ProtocolVersion,
+            ["transport"] = "websocket",
             ["roomId"] = room.RoomId,
-            ["relayPort"] = _config.ListenPort,
-            ["hostToken"] = RelayWire.TokenText(room.HostToken),
+            ["hostToken"] = room.HostToken,
             ["controlToken"] = control.Token,
             ["graceSeconds"] = _config.GraceSeconds,
             ["rejoinReservationSeconds"] = _config.RejoinReservationSeconds
         };
     }
 
-    private JsonObject JoinRoomAsync(JsonObject request)
+    private JsonObject JoinRoom(JsonObject request)
     {
         string roomId = ReadString(request, "roomId");
+        string rejoinToken = ReadString(request, "rejoinToken");
         if (ReadInt(request, "protocol", 0) != ProtocolVersion)
         {
             return Error("协议版本不一致", "version_mismatch");
         }
-        Room? room;
-        lock (_gate)
-        {
-            _roomsById.TryGetValue(roomId, out room);
-        }
-        if (room == null)
-        {
-            return Error("房间不存在", "room_closed");
-        }
-        if (room.Clients.Count >= room.MaxPlayers - 1)
-        {
-            return Error("房间已满", "room_full");
-        }
-
-        int relayPort = AllocateRelayPort();
-        if (relayPort == 0)
-        {
-            return Error("服务器 ENet 中继端口已用完", "relay_full");
-        }
-
-        uint clientId;
+        ulong netId = ulong.TryParse(ReadString(request, "netId"), out ulong parsedNetId)
+            ? parsedNetId
+            : 0;
+        string nickname = SanitizeName(ReadString(request, "nickname"));
         ClientState client;
+        ControlSession? replacedControl = null;
+        DataSession? replacedData = null;
+        bool rejoined = false;
         lock (_gate)
         {
-            clientId = room.NextClientId++;
-            string rejoinToken = RelayWire.TokenText(RelayWire.NewToken(32));
-            client = new ClientState
+            if (!_roomsById.TryGetValue(roomId, out Room? room))
             {
-                ClientId = clientId,
-                NetId = ulong.TryParse(ReadString(request, "netId"), out ulong netId) ? netId : 0,
-                Name = SanitizeName(ReadString(request, "nickname")),
-                ClientToken = RelayWire.NewToken(RelayWire.TokenBytes),
-                RejoinToken = rejoinToken,
-                RelayPort = relayPort,
-                Relay = new ClientRelay(this, room.RoomId, clientId, relayPort, _bindAddress)
-            };
-            room.Clients.Add(client);
+                return Error("房间不存在", "room_closed");
+            }
+            ClientState? existing = null;
+            if (!string.IsNullOrWhiteSpace(rejoinToken))
+            {
+                existing = room.Clients.FirstOrDefault(candidate =>
+                    candidate.NetId == netId &&
+                    candidate.RejoinToken == rejoinToken);
+                if (existing == null)
+                {
+                    return Error("玩家凭据无效", "rejoin_denied");
+                }
+            }
+            else if (room.Started)
+            {
+                return Error("对局已经开始", "rejoin_denied");
+            }
+            else if (room.Clients.Count >= room.MaxPlayers - 1)
+            {
+                return Error("房间已满", "room_full");
+            }
+
+            if (existing != null)
+            {
+                rejoined = true;
+                replacedControl = existing.Control;
+                replacedData = existing.Data;
+                client = new ClientState
+                {
+                    ClientId = existing.ClientId,
+                    NetId = existing.NetId,
+                    Name = nickname,
+                    ClientToken = NewToken(32),
+                    RejoinToken = NewToken(32)
+                };
+                int index = room.Clients.IndexOf(existing);
+                room.Clients[index] = client;
+            }
+            else
+            {
+                uint clientId = room.NextClientId++;
+                client = new ClientState
+                {
+                    ClientId = clientId,
+                    NetId = netId,
+                    Name = nickname,
+                    ClientToken = NewToken(32),
+                    RejoinToken = NewToken(32)
+                };
+                room.Clients.Add(client);
+            }
+            if (replacedControl != null)
+            {
+                _controls.Remove(replacedControl.Token);
+            }
+            if (replacedData != null)
+            {
+                _dataSessions.Remove(replacedData.Token);
+            }
         }
-        ControlSession control = NewControl("client", room.RoomId, clientId);
+        if (replacedControl != null)
+        {
+            _ = replacedControl.DisposeAsync();
+        }
+        if (replacedData != null)
+        {
+            _ = replacedData.DisposeAsync();
+        }
+        ControlSession control = NewControl("client", roomId, client.ClientId);
         client.Control = control;
-        _ = SendRosterAsync(room.RoomId, CancellationToken.None);
+        _ = SendRosterAsync(roomId, CancellationToken.None);
         return new JsonObject
         {
             ["ok"] = true,
             ["action"] = "join_room",
             ["protocol"] = ProtocolVersion,
-            ["roomId"] = room.RoomId,
-            ["relayPort"] = relayPort,
-            ["clientToken"] = RelayWire.TokenText(client.ClientToken),
+            ["transport"] = "websocket",
+            ["roomId"] = roomId,
+            ["clientToken"] = client.ClientToken,
             ["rejoinToken"] = client.RejoinToken,
             ["controlToken"] = control.Token,
-            ["rejoinDelayMilliseconds"] = 0,
+            ["rejoinDelayMilliseconds"] = rejoined ? 750 : 0,
             ["graceSeconds"] = _config.GraceSeconds,
             ["rejoinReservationSeconds"] = _config.RejoinReservationSeconds
         };
     }
 
-    private JsonObject ResumeHostAsync(JsonObject request)
+    private JsonObject ResumeHost(JsonObject request)
     {
         string roomId = ReadString(request, "roomId");
         string hostToken = ReadString(request, "hostToken");
@@ -585,8 +846,7 @@ internal sealed class WebRelayServer
         {
             _roomsById.TryGetValue(roomId, out room);
         }
-        if (room == null ||
-            hostToken != RelayWire.TokenText(room.HostToken))
+        if (room == null || hostToken != room.HostToken)
         {
             return Error("房主凭据无效", "rejoin_denied");
         }
@@ -597,14 +857,13 @@ internal sealed class WebRelayServer
             ["ok"] = true,
             ["action"] = "resume_host",
             ["protocol"] = ProtocolVersion,
+            ["transport"] = "websocket",
             ["roomId"] = room.RoomId,
-            ["relayPort"] = _config.ListenPort,
-            ["controlToken"] = control.Token,
-            ["graceSeconds"] = _config.GraceSeconds
+            ["controlToken"] = control.Token
         };
     }
 
-    private JsonObject ResumeClientAsync(JsonObject request)
+    private JsonObject ResumeClient(JsonObject request)
     {
         string clientToken = ReadString(request, "clientToken");
         lock (_gate)
@@ -612,7 +871,7 @@ internal sealed class WebRelayServer
             foreach (Room room in _roomsById.Values)
             {
                 ClientState? client = room.Clients.FirstOrDefault(candidate =>
-                    RelayWire.TokenText(candidate.ClientToken) == clientToken);
+                    candidate.ClientToken == clientToken);
                 if (client == null)
                 {
                     continue;
@@ -624,10 +883,9 @@ internal sealed class WebRelayServer
                     ["ok"] = true,
                     ["action"] = "resume_client",
                     ["protocol"] = ProtocolVersion,
+                    ["transport"] = "websocket",
                     ["roomId"] = room.RoomId,
-                    ["relayPort"] = client.RelayPort,
-                    ["controlToken"] = control.Token,
-                    ["graceSeconds"] = _config.GraceSeconds
+                    ["controlToken"] = control.Token
                 };
             }
         }
@@ -637,25 +895,46 @@ internal sealed class WebRelayServer
     private JsonObject LeaveRoom(JsonObject request)
     {
         string clientToken = ReadString(request, "clientToken");
+        Room? room = null;
+        ClientState? leaving = null;
         lock (_gate)
         {
-            foreach (Room room in _roomsById.Values)
+            foreach (Room candidate in _roomsById.Values)
             {
-                ClientState? client = room.Clients.FirstOrDefault(candidate =>
-                    RelayWire.TokenText(candidate.ClientToken) == clientToken);
+                ClientState? client = candidate.Clients.FirstOrDefault(item =>
+                    item.ClientToken == clientToken);
                 if (client == null)
                 {
                     continue;
                 }
-                room.Clients.Remove(client);
-                _relayPorts.Remove(client.RelayPort);
-                _ = client.Relay.DisposeAsync();
-                if (!ReadBool(request, "revokeRejoin"))
+                room = candidate;
+                leaving = client;
+                candidate.Clients.Remove(client);
+                if (client.Control != null)
                 {
-                    client.LastSeen = DateTime.UtcNow.AddSeconds(-_config.GraceSeconds);
+                    _controls.Remove(client.Control.Token);
+                }
+                if (client.Data != null)
+                {
+                    _dataSessions.Remove(client.Data.Token);
                 }
                 break;
             }
+        }
+        if (room != null && leaving != null)
+        {
+            _ = NotifyHostPeerAsync(
+                room,
+                "peer_disconnected",
+                leaving.NetId,
+                leaving.Name,
+                CancellationToken.None);
+            _ = SendEventAsync(room, new JsonObject
+            {
+                ["event"] = "client_left",
+                ["netId"] = leaving.NetId.ToString(),
+                ["name"] = leaving.Name
+            }, CancellationToken.None);
         }
         return new JsonObject { ["ok"] = true, ["action"] = "leave_room" };
     }
@@ -663,20 +942,23 @@ internal sealed class WebRelayServer
     private JsonObject CloseRoom(JsonObject request)
     {
         string hostToken = ReadString(request, "hostToken");
-        string? roomId = null;
+        Room? room;
         lock (_gate)
         {
-            Room? room = _roomsById.Values.FirstOrDefault(candidate =>
-                RelayWire.TokenText(candidate.HostToken) == hostToken);
+            room = _roomsById.Values.FirstOrDefault(candidate =>
+                candidate.HostToken == hostToken);
             if (room != null)
             {
-                roomId = room.RoomId;
                 RemoveRoomLocked(room);
             }
         }
-        if (roomId != null)
+        if (room != null)
         {
-            _ = BroadcastRoomClosedIfNeeded(roomId, CancellationToken.None);
+            _ = SendEventAsync(room, new JsonObject
+            {
+                ["event"] = "room_closed",
+                ["reason"] = "房主已关闭房间"
+            }, CancellationToken.None);
         }
         return new JsonObject { ["ok"] = true, ["action"] = "close_room" };
     }
@@ -687,7 +969,7 @@ internal sealed class WebRelayServer
         lock (_gate)
         {
             Room? room = _roomsById.Values.FirstOrDefault(candidate =>
-                RelayWire.TokenText(candidate.HostToken) == hostToken);
+                candidate.HostToken == hostToken);
             if (room != null)
             {
                 room.Started = ReadBool(request, "started");
@@ -700,7 +982,7 @@ internal sealed class WebRelayServer
     {
         ControlSession session = new()
         {
-            Token = RelayWire.TokenText(RelayWire.NewToken(32)),
+            Token = NewToken(32),
             Role = role,
             RoomId = roomId,
             ClientId = clientId
@@ -712,204 +994,6 @@ internal sealed class WebRelayServer
         return session;
     }
 
-    private int AllocateRelayPort()
-    {
-        lock (_gate)
-        {
-            for (int port = _config.RelayPortStart;
-                 port <= _config.RelayPortEnd;
-                 port++)
-            {
-                if (_relayPorts.Contains(port))
-                {
-                    continue;
-                }
-                _relayPorts.Add(port);
-                return port;
-            }
-        }
-        return 0;
-    }
-
-    private async Task HandleClientEnetDatagramAsync(
-        string roomId,
-        uint clientId,
-        IPEndPoint endpoint,
-        byte[] payload,
-        CancellationToken cancellationToken)
-    {
-        Room? room;
-        ClientState? client;
-        IPEndPoint? hostEndpoint;
-        lock (_gate)
-        {
-            _roomsById.TryGetValue(roomId, out room);
-            client = room?.Clients.FirstOrDefault(candidate => candidate.ClientId == clientId);
-            if (client == null || room == null)
-            {
-                return;
-            }
-            client.Endpoint = endpoint;
-            client.LastSeen = DateTime.UtcNow;
-            hostEndpoint = room.HostEndpoint;
-        }
-        if (hostEndpoint == null)
-        {
-            return;
-        }
-        byte[] packet = RelayWire.ServerHostData(clientId, payload);
-        await _hostUdp.SendAsync(packet, hostEndpoint, cancellationToken);
-    }
-
-    private async Task HostUdpLoopAsync(CancellationToken cancellationToken)
-    {
-        while (!cancellationToken.IsCancellationRequested)
-        {
-            try
-            {
-                UdpReceiveResult result = await _hostUdp.ReceiveAsync(cancellationToken);
-                if (!RelayWire.TryParse(result.Buffer, out RelayPacket packet))
-                {
-                    continue;
-                }
-                switch (packet.Type)
-                {
-                    case RelayPacketType.HostRegister:
-                    case RelayPacketType.HostHeartbeat:
-                        HandleHostHeartbeat(packet, result.RemoteEndPoint);
-                        break;
-                    case RelayPacketType.HostData:
-                        await HandleHostDataAsync(packet, result.RemoteEndPoint, cancellationToken);
-                        break;
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-            catch (ObjectDisposedException)
-            {
-                break;
-            }
-            catch (Exception error)
-            {
-                Console.WriteLine($"房主 UDP 通道错误：{error.Message}");
-            }
-        }
-    }
-
-    private void HandleHostHeartbeat(RelayPacket packet, IPEndPoint endpoint)
-    {
-        string roomId = RelayWire.TokenText(packet.RoomToken);
-        string hostToken = RelayWire.TokenText(packet.Payload);
-        lock (_gate)
-        {
-            if (!_roomsById.TryGetValue(roomId, out Room? room) ||
-                hostToken != RelayWire.TokenText(room.HostToken))
-            {
-                return;
-            }
-            if (room.HostEndpoint != null)
-            {
-                _hostEndpointRooms.Remove(room.HostEndpoint);
-            }
-            room.HostEndpoint = endpoint;
-            room.HostLastSeen = DateTime.UtcNow;
-            _hostEndpointRooms[endpoint] = room;
-        }
-    }
-
-    private async Task HandleHostDataAsync(
-        RelayPacket packet,
-        IPEndPoint endpoint,
-        CancellationToken cancellationToken)
-    {
-        ClientState? client;
-        lock (_gate)
-        {
-            if (!_hostEndpointRooms.TryGetValue(endpoint, out Room? room))
-            {
-                return;
-            }
-            client = room.Clients.FirstOrDefault(candidate =>
-                candidate.ClientId == packet.ClientId);
-        }
-        if (client?.Endpoint != null)
-        {
-            await client.Relay.SendToClientAsync(
-                client.Endpoint,
-                packet.Payload,
-                cancellationToken);
-        }
-    }
-
-    private async Task StateLoopAsync(CancellationToken cancellationToken)
-    {
-        while (!cancellationToken.IsCancellationRequested)
-        {
-            try
-            {
-                List<(Room Room, ClientState Client)> expired = new();
-                List<Room> hosts = new();
-                lock (_gate)
-                {
-                    foreach (Room room in _roomsById.Values)
-                    {
-                        if (room.HostEndpoint != null)
-                        {
-                            hosts.Add(room);
-                        }
-                        foreach (ClientState client in room.Clients.ToArray())
-                        {
-                            if ((DateTime.UtcNow - client.LastSeen).TotalSeconds >
-                                _config.GraceSeconds)
-                            {
-                                expired.Add((room, client));
-                            }
-                        }
-                    }
-                }
-                foreach (Room room in hosts)
-                {
-                    IPEndPoint? endpoint = room.HostEndpoint;
-                    if (endpoint == null)
-                    {
-                        continue;
-                    }
-                    foreach (ClientState client in room.Clients.ToArray())
-                    {
-                        byte[] alive = RelayWire.ServerHostClientAlive(client.ClientId);
-                        await _hostUdp.SendAsync(alive, endpoint, cancellationToken);
-                    }
-                }
-                foreach ((Room room, ClientState client) in expired)
-                {
-                    await SendEventAsync(room, new JsonObject
-                    {
-                        ["event"] = "client_expired",
-                        ["netId"] = client.NetId.ToString(),
-                        ["name"] = client.Name
-                    }, cancellationToken);
-                }
-                await Task.Delay(1000, cancellationToken);
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-            catch (Exception error)
-            {
-                Console.WriteLine($"服务器状态循环错误：{error.Message}");
-            }
-        }
-    }
-
-    private async Task SendInitialHostStateAsync(Room room, CancellationToken cancellationToken)
-    {
-        await SendRosterAsync(room.RoomId, cancellationToken);
-        await SendNetworkStateAsync(room, cancellationToken);
-    }
-
     private async Task SendRosterAsync(string roomId, CancellationToken cancellationToken)
     {
         Room? room;
@@ -917,23 +1001,20 @@ internal sealed class WebRelayServer
         {
             _roomsById.TryGetValue(roomId, out room);
         }
-        if (room != null)
+        if (room == null)
         {
-            await SendEventAsync(room, new JsonObject
-            {
-                ["event"] = "roster",
-                ["players"] = BuildRoster(room)
-            }, cancellationToken);
+            return;
         }
-    }
-
-    private async Task SendNetworkStateAsync(Room room, CancellationToken cancellationToken)
-    {
+        await SendEventAsync(room, new JsonObject
+        {
+            ["event"] = "roster",
+            ["players"] = BuildRoster(room)
+        }, cancellationToken);
         await SendEventAsync(room, new JsonObject
         {
             ["event"] = "network_state",
-            ["paused"] = room.Paused,
-            ["reason"] = room.Paused ? "等待房主连接" : string.Empty,
+            ["paused"] = false,
+            ["reason"] = string.Empty,
             ["remainingSeconds"] = _config.GraceSeconds
         }, cancellationToken);
     }
@@ -959,8 +1040,8 @@ internal sealed class WebRelayServer
         await control.SendAsync(new JsonObject
         {
             ["event"] = "network_state",
-            ["paused"] = room.Paused,
-            ["reason"] = room.Paused ? "等待房主连接" : string.Empty,
+            ["paused"] = false,
+            ["reason"] = string.Empty,
             ["remainingSeconds"] = _config.GraceSeconds
         }, cancellationToken);
     }
@@ -970,17 +1051,18 @@ internal sealed class WebRelayServer
         JsonObject eventNode,
         CancellationToken cancellationToken)
     {
-        List<ControlSession> sessions = new();
+        List<ControlSession> sessions;
         lock (_gate)
         {
+            sessions = room.Clients
+                .Select(client => client.Control)
+                .Where(control => control != null)
+                .Select(control => control!)
+                .ToList();
             if (room.HostControl != null)
             {
                 sessions.Add(room.HostControl);
             }
-            sessions.AddRange(room.Clients
-                .Select(client => client.Control)
-                .Where(control => control != null)
-                .Select(control => control!));
         }
         foreach (ControlSession session in sessions.Distinct())
         {
@@ -991,25 +1073,6 @@ internal sealed class WebRelayServer
             catch
             {
             }
-        }
-    }
-
-    private async Task BroadcastRoomClosedIfNeeded(
-        string roomId,
-        CancellationToken cancellationToken)
-    {
-        Room? room;
-        lock (_gate)
-        {
-            _roomsById.TryGetValue(roomId, out room);
-        }
-        if (room != null)
-        {
-            await SendEventAsync(room, new JsonObject
-            {
-                ["event"] = "room_closed",
-                ["reason"] = "房主已关闭房间"
-            }, cancellationToken);
         }
     }
 
@@ -1025,16 +1088,17 @@ internal sealed class WebRelayServer
             ["joinable"] = !room.Started && room.Clients.Count < room.MaxPlayers - 1,
             ["started"] = room.Started,
             ["rejoinable"] = room.Clients.Count > 0,
-            ["reservedPlayers"] = room.Clients.Count(client => client.Endpoint == null),
-            ["relayPort"] = 0,
+            ["reservedPlayers"] = room.Clients.Count(client => client.Data == null),
+            ["transport"] = "websocket",
             ["players"] = BuildRoster(room),
-            ["savedSlots"] = new JsonArray(room.SavedSlots.Select(slot => (JsonNode)new JsonObject
-            {
-                ["netId"] = slot.NetId.ToString(),
-                ["name"] = slot.Name,
-                ["character"] = slot.Character,
-                ["isHost"] = slot.IsHost
-            }).ToArray())
+            ["savedSlots"] = new JsonArray(room.SavedSlots.Select(slot =>
+                (JsonNode)new JsonObject
+                {
+                    ["netId"] = slot.NetId.ToString(),
+                    ["name"] = slot.Name,
+                    ["character"] = slot.Character,
+                    ["isHost"] = slot.IsHost
+                }).ToArray())
         };
     }
 
@@ -1083,23 +1147,115 @@ internal sealed class WebRelayServer
     private void RemoveRoomLocked(Room room)
     {
         _roomsById.Remove(room.RoomId);
-        if (room.HostEndpoint != null)
-        {
-            _hostEndpointRooms.Remove(room.HostEndpoint);
-        }
         foreach (ClientState client in room.Clients)
         {
-            _relayPorts.Remove(client.RelayPort);
-            _ = client.Relay.DisposeAsync();
             if (client.Control != null)
             {
                 _controls.Remove(client.Control.Token);
+            }
+            if (client.Data != null)
+            {
+                _dataSessions.Remove(client.Data.Token);
+                _ = client.Data.DisposeAsync();
             }
         }
         if (room.HostControl != null)
         {
             _controls.Remove(room.HostControl.Token);
         }
+        if (room.HostData != null)
+        {
+            _dataSessions.Remove(room.HostData.Token);
+            _ = room.HostData.DisposeAsync();
+        }
+    }
+
+    private async Task StateLoopAsync(CancellationToken cancellationToken)
+    {
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                List<(Room Room, ClientState Client)> expired = new();
+                lock (_gate)
+                {
+                    foreach (Room room in _roomsById.Values)
+                    {
+                        foreach (ClientState client in room.Clients.ToArray())
+                        {
+                            if ((DateTime.UtcNow - client.LastSeen).TotalSeconds >
+                                _config.RejoinReservationSeconds)
+                            {
+                                expired.Add((room, client));
+                            }
+                        }
+                    }
+                }
+                foreach ((Room room, ClientState client) in expired)
+                {
+                    lock (_gate)
+                    {
+                        room.Clients.Remove(client);
+                        if (client.Control != null)
+                        {
+                            _controls.Remove(client.Control.Token);
+                        }
+                        if (client.Data != null)
+                        {
+                            _dataSessions.Remove(client.Data.Token);
+                        }
+                    }
+                    await SendEventAsync(room, new JsonObject
+                    {
+                        ["event"] = "client_expired",
+                        ["netId"] = client.NetId.ToString(),
+                        ["name"] = client.Name
+                    }, cancellationToken);
+                }
+                await Task.Delay(1000, cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (Exception error)
+            {
+                Console.WriteLine($"服务器状态循环错误：{error.Message}");
+            }
+        }
+    }
+
+    private static async Task<(WebSocketMessageType Type, byte[] Payload)>
+        ReceiveMessageAsync(WebSocket socket, CancellationToken cancellationToken)
+    {
+        byte[] buffer = new byte[16 * 1024];
+        using MemoryStream message = new();
+        while (true)
+        {
+            ValueWebSocketReceiveResult result = await socket.ReceiveAsync(
+                buffer.AsMemory(),
+                cancellationToken);
+            if (result.MessageType == WebSocketMessageType.Close)
+            {
+                return (WebSocketMessageType.Close, Array.Empty<byte>());
+            }
+            message.Write(buffer, 0, result.Count);
+            if (!result.EndOfMessage)
+            {
+                continue;
+            }
+            return (
+                result.MessageType,
+                message.GetBuffer().AsSpan(0, (int)message.Length).ToArray());
+        }
+    }
+
+    private static string NewToken(int byteCount)
+    {
+        return Convert.ToBase64String(RandomNumberGenerator.GetBytes(byteCount))
+            .TrimEnd('=')
+            .Replace('+', '-')
+            .Replace('/', '_');
     }
 
     private static JsonObject Error(
@@ -1129,14 +1285,19 @@ internal sealed class WebRelayServer
             : fallback;
 
     private static bool ReadBool(JsonObject request, string property) =>
-        request[property] is JsonValue value && value.TryGetValue(out bool parsed) && parsed;
+        request[property] is JsonValue value &&
+        value.TryGetValue(out bool parsed) &&
+        parsed;
 
     private static string SanitizeName(string value)
     {
         string normalized = string.Join(
             " ",
-            (value ?? string.Empty).Trim()
-                .Split(new[] { '\r', '\n', '\t' }, StringSplitOptions.RemoveEmptyEntries));
+            (value ?? string.Empty)
+                .Trim()
+                .Split(
+                    new[] { '\r', '\n', '\t' },
+                    StringSplitOptions.RemoveEmptyEntries));
         return normalized.Length <= 32 ? normalized : normalized[..32];
     }
 

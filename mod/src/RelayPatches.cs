@@ -1,5 +1,3 @@
-using System.Reflection;
-using System.Text.Json;
 using System.Threading.Tasks;
 using Godot;
 using HarmonyLib;
@@ -34,29 +32,7 @@ internal static class RelayPatches
             NetHostGameService netService,
             int maxClients)
         {
-            NetErrorInfo? error = netService.StartENetHost(33771, maxClients);
-            if (error.HasValue)
-            {
-                return error;
-            }
-            await RelayHostRuntime.WaitForStartupAsync();
-            return null;
-        }
-    }
-
-    [HarmonyPatch(typeof(NetHostGameService), nameof(NetHostGameService.StartENetHost))]
-    private static class ENetHostStartedPatch
-    {
-        private static void Postfix(
-            NetHostGameService __instance,
-            int maxClients,
-            NetErrorInfo? __result)
-        {
-            if (!RelayConfig.IsUsable || __result.HasValue)
-            {
-                return;
-            }
-            _ = RelayHostRuntime.Start(__instance, maxClients);
+            return await RelayHostRuntime.StartAsync(netService, maxClients);
         }
     }
 
@@ -114,36 +90,5 @@ internal static class RelayPatches
         }
     }
 
-    [HarmonyPatch]
-    private static class ENetTimeoutPatch
-    {
-        private static MethodBase? TargetMethod()
-        {
-            Type? peerType = typeof(ENetPacketPeer);
-            return peerType.GetMethod(
-                "SetTimeout",
-                BindingFlags.Instance | BindingFlags.Public,
-                binder: null,
-                types: new[] { typeof(int), typeof(int), typeof(int) },
-                modifiers: null);
-        }
-
-        private static bool Prefix(
-            MethodBase __originalMethod,
-            ref int timeout,
-            ref int timeoutMin,
-            ref int timeoutMax)
-        {
-            _ = __originalMethod;
-            if (!RelayConfig.IsUsable)
-            {
-                return true;
-            }
-            timeout = Math.Max(timeout, 32);
-            timeoutMin = Math.Max(timeoutMin, 15000);
-            timeoutMax = Math.Max(timeoutMax, 90000);
-            return true;
-        }
-    }
 }
 

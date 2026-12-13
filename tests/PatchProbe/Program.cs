@@ -270,6 +270,9 @@ try
     Type treasureSynchronizerType = game.GetType(
         "MegaCrit.Sts2.Core.Multiplayer.Game.TreasureRoomRelicSynchronizer",
         throwOnError: true)!;
+    Type eventSynchronizerType = game.GetType(
+        "MegaCrit.Sts2.Core.Multiplayer.Game.EventSynchronizer",
+        throwOnError: true)!;
     Type progressSaveManagerType = game.GetType(
         "MegaCrit.Sts2.Core.Saves.Managers.ProgressSaveManager",
         throwOnError: true)!;
@@ -336,6 +339,22 @@ try
         mod.GetType(
             "Sts2RelayOptimizer.RelayPeerInputSnapshotMessage",
             throwOnError: false) != null;
+    bool eventStateSchema =
+        eventSynchronizerType.GetField(
+            "_events",
+            BindingFlags.Instance | BindingFlags.NonPublic) != null ||
+        eventSynchronizerType.GetField(
+            "_playerEvents",
+            BindingFlags.Instance | BindingFlags.NonPublic)?
+            .FieldType.GetGenericArguments().FirstOrDefault()?
+            .GetField(
+                "eventModel",
+                BindingFlags.Instance | BindingFlags.Public |
+                    BindingFlags.NonPublic) != null ||
+        eventSynchronizerType.GetProperty(
+            "Events",
+            BindingFlags.Instance | BindingFlags.Public |
+                BindingFlags.NonPublic) != null;
     bool combatCardIdSchema =
         combatCardDbType.GetField(
             "_nextId",
@@ -573,6 +592,7 @@ try
         $"run-init={runInitializationPatched}; " +
         $"room-restore={roomRestorePatched}; " +
         $"recovery-state-schema={recoveryStateSchema}; " +
+        $"event-state-schema={eventStateSchema}; " +
         $"recovery-runtime-schema={recoveryRuntimeSchema}; " +
         $"save-identity-patched={saveIdentityPatched}; " +
         $"save-identity-schema={saveIdentitySchema}; " +
@@ -590,6 +610,7 @@ try
         runInitializationPatched &&
         roomRestorePatched &&
         recoveryStateSchema &&
+        eventStateSchema &&
         recoveryRuntimeSchema &&
         saveIdentityPatched &&
         saveIdentitySchema &&

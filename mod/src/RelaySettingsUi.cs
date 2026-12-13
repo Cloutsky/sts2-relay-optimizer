@@ -364,7 +364,7 @@ internal static class RelaySettingsUi
         }
 
         error.Text = string.Empty;
-        status.Text = "正在测试 HTTP 控制面与 ENet 中继配置...";
+        status.Text = "正在测试 HTTP 控制面与 WebSocket 数据通道...";
         status.Modulate = new Color(0.85f, 0.85f, 0.85f);
         testButton.Disabled = true;
         try
@@ -374,7 +374,7 @@ internal static class RelaySettingsUi
                 port,
                 CancellationToken.None);
             status.Text = result.Message;
-            status.Modulate = result.TcpReachable && result.UdpReachable
+            status.Modulate = result.ControlReachable && result.DataReachable
                 ? new Color(0.55f, 1f, 0.55f)
                 : new Color(1f, 0.55f, 0.45f);
         }

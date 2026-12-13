@@ -15,113 +15,70 @@ if (-not (Test-Path -LiteralPath $publishedServer) -and
 $temp = Join-Path $env:TEMP ("sts2-relay-smoke-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $temp | Out-Null
 $config = Join-Path $temp 'relay-config.json'
-$stdout = Join-Path $temp 'server.out.log'
-$stderr = Join-Path $temp 'server.err.log'
 $process = $null
+$control = $null
+$hostData = $null
+$clientData = $null
 
-function Decode-Token([string]$text) {
-    $normalized = $text.Replace('-', '+').Replace('_', '/')
-    $padding = (4 - ($normalized.Length % 4)) % 4
-    $normalized += ('=' * $padding)
-    return [Convert]::FromBase64String($normalized)
+function Invoke-Control([hashtable]$Body) {
+    $json = $Body | ConvertTo-Json -Depth 20 -Compress
+    return Invoke-RestMethod `
+        -Method Post `
+        -Uri "http://127.0.0.1:$Port/api/control" `
+        -ContentType 'application/json' `
+        -Body $json `
+        -SkipHttpErrorCheck `
+        -TimeoutSec 10
 }
 
-function Write-Control($writer, [hashtable]$message) {
-    $writer.WriteLine(($message | ConvertTo-Json -Compress))
-    $writer.Flush()
-}
-
-function Read-Control($reader) {
-    $task = $reader.ReadLineAsync()
-    if (-not $task.Wait(5000)) {
-        throw 'Timed out waiting for a control message.'
+function Receive-Text($Socket, [byte[]]$Buffer) {
+    $segment = [ArraySegment[byte]]::new($Buffer)
+    $result = $Socket.ReceiveAsync(
+        $segment,
+        [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+    return [pscustomobject]@{
+        Result = $result
+        Text = [Text.Encoding]::UTF8.GetString($Buffer, 0, $result.Count)
     }
-    $line = $task.Result
-    if ($null -eq $line) {
-        throw 'Control connection closed unexpectedly.'
-    }
-    return $line | ConvertFrom-Json
 }
 
-function Read-ControlUntil($reader, [string]$action) {
-    for ($i = 0; $i -lt 20; $i++) {
-        $message = Read-Control $reader
-        if ($message.PSObject.Properties.Name -contains 'action' -and $message.action -eq $action) {
-            return $message
-        }
+function Write-BeUInt64([byte[]]$Buffer, [int]$Offset, [uint64]$Value) {
+    for ($i = 7; $i -ge 0; $i--) {
+        $Buffer[$Offset + $i] = [byte]($Value -band 0xff)
+        $Value = $Value -shr 8
     }
-    throw "Did not receive control response for action $action."
 }
 
-function Read-EventUntil($reader, [string]$eventName, [object]$paused = $null) {
-    for ($i = 0; $i -lt 40; $i++) {
-        $message = Read-Control $reader
-        Write-Verbose ("control event={0} paused={1} action={2}" -f $message.event, $message.paused, $message.action)
-        if ($message.PSObject.Properties.Name -contains 'event' -and
-            $message.event -eq $eventName -and
-            ($null -eq $paused -or [bool]$message.paused -eq [bool]$paused)) {
-            return $message
-        }
-    }
-    throw "Did not receive event $eventName with paused=$paused."
+function Write-BeInt32([byte[]]$Buffer, [int]$Offset, [int]$Value) {
+    $Buffer[$Offset] = [byte](($Value -shr 24) -band 0xff)
+    $Buffer[$Offset + 1] = [byte](($Value -shr 16) -band 0xff)
+    $Buffer[$Offset + 2] = [byte](($Value -shr 8) -band 0xff)
+    $Buffer[$Offset + 3] = [byte]($Value -band 0xff)
 }
 
-function Bytes-Type([byte]$type, [byte[]]$body) {
-    $magic = [Text.Encoding]::ASCII.GetBytes('STS2ROP1')
-    $stream = [IO.MemoryStream]::new()
-    $stream.Write($magic, 0, $magic.Length)
-    $stream.WriteByte($type)
-    if ($body.Length -gt 0) {
-        $stream.Write($body, 0, $body.Length)
+function Read-BeUInt64([byte[]]$Buffer, [int]$Offset) {
+    [uint64]$value = 0
+    for ($i = 0; $i -lt 8; $i++) {
+        $value = ($value -shl 8) -bor $Buffer[$Offset + $i]
     }
-    return $stream.ToArray()
+    return $value
 }
 
-function Receive-Packet($udp, [int]$timeoutMs = 5000) {
-    $udp.Client.ReceiveTimeout = $timeoutMs
-    $remote = [Net.IPEndPoint]::new([Net.IPAddress]::Any, 0)
-    return $udp.Receive([ref]$remote)
-}
-
-function Receive-PacketType($udp, [byte]$type, [int]$timeoutMs = 5000) {
-    $deadline = [DateTime]::UtcNow.AddMilliseconds($timeoutMs)
-    while ([DateTime]::UtcNow -lt $deadline) {
-        $remaining = [Math]::Max(100, [int]($deadline - [DateTime]::UtcNow).TotalMilliseconds)
-        $packet = Receive-Packet $udp $remaining
-        if ($packet[8] -eq $type) {
-            return $packet
-        }
+function Read-BeInt32([byte[]]$Buffer, [int]$Offset) {
+    [uint32]$value = 0
+    for ($i = 0; $i -lt 4; $i++) {
+        $value = ($value -shl 8) -bor $Buffer[$Offset + $i]
     }
-    throw "Timed out waiting for relay packet type $type."
-}
-
-function Receive-ControlEventUntil($udp, [string]$eventName, [int]$timeoutMs = 5000) {
-    $deadline = [DateTime]::UtcNow.AddMilliseconds($timeoutMs)
-    while ([DateTime]::UtcNow -lt $deadline) {
-        $remaining = [Math]::Max(100, [int]($deadline - [DateTime]::UtcNow).TotalMilliseconds)
-        $packet = Receive-Packet $udp $remaining
-        if ($packet[8] -ne 22) {
-            continue
-        }
-        $message = [Text.Encoding]::UTF8.GetString(
-            $packet,
-            13,
-            $packet.Length - 13) | ConvertFrom-Json
-        if ($message.PSObject.Properties.Name -contains 'event' -and
-            $message.event -eq $eventName) {
-            return $message
-        }
-    }
-    throw "Timed out waiting for UDP control event $eventName."
+    return [int]$value
 }
 
 try {
     $psi = [Diagnostics.ProcessStartInfo]::new()
-    if (Test-Path -LiteralPath $serverDll) {
+    if (Test-Path -LiteralPath $publishedServer) {
+        $psi.FileName = $publishedServer
+    } else {
         $psi.FileName = 'dotnet'
         $psi.ArgumentList.Add($serverDll)
-    } else {
-        $psi.FileName = $publishedServer
     }
     $psi.ArgumentList.Add('--port')
     $psi.ArgumentList.Add("$Port")
@@ -136,325 +93,261 @@ try {
     $null = $process.BeginOutputReadLine()
     $null = $process.BeginErrorReadLine()
 
-    $ready = $false
-    for ($i = 0; $i -lt 40; $i++) {
+    $health = $null
+    for ($i = 0; $i -lt 60; $i++) {
         Start-Sleep -Milliseconds 100
         try {
-            $probe = [Net.Sockets.TcpClient]::new()
-            $probe.Connect('127.0.0.1', $Port)
-            $probe.Dispose()
-            $ready = $true
-            break
+            $candidate = Invoke-RestMethod `
+                -Uri "http://127.0.0.1:$Port/api/health" `
+                -TimeoutSec 2
+            if ($candidate.ok -and
+                $candidate.protocol -eq 4 -and
+                $candidate.transport -eq 'websocket') {
+                $health = $candidate
+                break
+            }
         } catch {
         }
     }
-    if (-not $ready) {
-        throw "Server did not open TCP port $Port."
+    if ($null -eq $health) {
+        throw "Server health endpoint did not become ready on port $Port."
     }
 
-    $oldTcp = [Net.Sockets.TcpClient]::new('127.0.0.1', $Port)
-    $oldReader = [IO.StreamReader]::new($oldTcp.GetStream())
-    $oldWriter = [IO.StreamWriter]::new($oldTcp.GetStream())
-    $oldWriter.NewLine = "`n"
-    Write-Control $oldWriter @{
+    $ping = Invoke-Control @{
+        action = 'ping'
+        protocol = 4
+    }
+    if (-not $ping.ok -or
+        $ping.protocol -ne 4 -or
+        $ping.transport -ne 'websocket') {
+        throw 'HTTP control ping did not return protocol 4 over WebSocket transport.'
+    }
+
+    $oldProtocol = Invoke-Control @{
         action = 'create_room'
-        protocol = 1
+        protocol = 3
         roomName = 'Old Protocol'
         nickname = 'Old Client'
         netId = '1'
         maxPlayers = 4
-        modVersion = '1.1.0'
+        modVersion = '1.3.0'
     }
-    $oldRejected = Read-Control $oldReader
-    if ($oldRejected.ok -or $oldRejected.error -notmatch '协议不一致') {
-        throw 'The server accepted a client using the obsolete relay protocol.'
+    if ($oldProtocol.ok -or $oldProtocol.errorCode -ne 'version_mismatch') {
+        throw 'Server accepted an obsolete protocol-3 room request.'
     }
-    $oldTcp.Dispose()
 
-    $hostTcp = [Net.Sockets.TcpClient]::new('127.0.0.1', $Port)
-    $hostReader = [IO.StreamReader]::new($hostTcp.GetStream())
-    $hostWriter = [IO.StreamWriter]::new($hostTcp.GetStream())
-    $hostWriter.NewLine = "`n"
-    $hostWriter.AutoFlush = $false
-    Write-Control $hostWriter @{
+    $created = Invoke-Control @{
         action = 'create_room'
-        protocol = 2
+        protocol = 4
         roomName = 'Smoke Room'
         nickname = 'Smoke Host'
         netId = '1'
         maxPlayers = 4
-        modVersion = '1.1.0'
+        modVersion = '1.4.0'
         savedSlots = @(
-            @{ netId = '1'; name = 'Smoke Host'; character = 'IRONCLAD'; isHost = $true },
-            @{ netId = '4242424242'; name = 'Smoke Client'; character = 'SILENT'; isHost = $false }
+            @{
+                netId = '1'
+                name = 'Smoke Host'
+                character = 'IRONCLAD'
+                isHost = $true
+            },
+            @{
+                netId = '4242424242'
+                name = 'Smoke Client'
+                character = 'SILENT'
+                isHost = $false
+            }
         )
     }
-    $created = Read-Control $hostReader
-    if (-not $created.ok) { throw "Create failed: $($created.error)" }
-
-    $hostUdp = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 0))
-    $roomToken = Decode-Token $created.roomId
-    $hostToken = Decode-Token $created.hostToken
-    $registerBody = [byte[]]::new($roomToken.Length + $hostToken.Length)
-    [Array]::Copy($roomToken, 0, $registerBody, 0, $roomToken.Length)
-    [Array]::Copy($hostToken, 0, $registerBody, $roomToken.Length, $hostToken.Length)
-    $register = Bytes-Type 3 $registerBody
-    $null = $hostUdp.Send($register, $register.Length, '127.0.0.1', $Port)
-    Start-Sleep -Milliseconds 150
-
-    $listTcp = [Net.Sockets.TcpClient]::new('127.0.0.1', $Port)
-    $listReader = [IO.StreamReader]::new($listTcp.GetStream())
-    $listWriter = [IO.StreamWriter]::new($listTcp.GetStream())
-    $listWriter.NewLine = "`n"
-    Write-Control $listWriter @{ action = 'list_rooms'; protocol = 2 }
-    $listed = Read-Control $listReader
-    if (-not $listed.ok -or $listed.rooms.Count -lt 1) {
-        throw 'Created room did not appear in the server room list.'
-    }
-    if ($listed.rooms[0].savedSlots.Count -ne 2) {
-        throw 'Saved-run slots were not preserved in the room list.'
+    if (-not $created.ok -or
+        [string]::IsNullOrWhiteSpace($created.roomId) -or
+        [string]::IsNullOrWhiteSpace($created.hostToken) -or
+        [string]::IsNullOrWhiteSpace($created.controlToken)) {
+        throw "Create room failed: $($created.error)"
     }
 
-    $probeUdp = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 0))
-    $probePayload = [byte[]](9, 8, 7, 6)
-    $probe = Bytes-Type 10 $probePayload
-    $null = $probeUdp.Send($probe, $probe.Length, '127.0.0.1', $Port)
-    $probeReply = Receive-Packet $probeUdp
-    if ($probeReply[8] -ne 11 -or (($probeReply[9..($probeReply.Length - 1)] -join ',')) -ne ($probePayload -join ',')) {
-        throw 'UDP probe did not round-trip.'
+    $listed = Invoke-Control @{
+        action = 'list_rooms'
+        protocol = 4
+    }
+    $room = @($listed.rooms | Where-Object roomId -eq $created.roomId)
+    if (-not $listed.ok -or
+        $room.Count -ne 1 -or
+        @($room[0].savedSlots).Count -ne 2 -or
+        $room[0].transport -ne 'websocket') {
+        throw 'Created room, transport, or saved slots were not returned correctly.'
     }
 
-    $clientTcp = [Net.Sockets.TcpClient]::new('127.0.0.1', $Port)
-    $clientReader = [IO.StreamReader]::new($clientTcp.GetStream())
-    $clientWriter = [IO.StreamWriter]::new($clientTcp.GetStream())
-    $clientWriter.NewLine = "`n"
-    Write-Control $clientWriter @{
+    $joined = Invoke-Control @{
         action = 'join_room'
-        protocol = 2
+        protocol = 4
         roomId = $created.roomId
         nickname = 'Smoke Client'
         netId = '4242424242'
-        modVersion = '1.1.0'
+        modVersion = '1.4.0'
     }
-    $joined = Read-Control $clientReader
-    if (-not $joined.ok) { throw "Join failed: $($joined.error)" }
-    if ([string]::IsNullOrWhiteSpace($joined.rejoinToken)) {
-        throw 'Join response did not include a rejoin credential.'
-    }
-
-    $clientUdp = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 0))
-    $clientToken = Decode-Token $joined.clientToken
-    $payload = [byte[]](1, 7, 13, 21)
-    $dataBody = [byte[]]::new($clientToken.Length + $payload.Length)
-    [Array]::Copy($clientToken, 0, $dataBody, 0, $clientToken.Length)
-    [Array]::Copy($payload, 0, $dataBody, $clientToken.Length, $payload.Length)
-    $clientPacket = Bytes-Type 1 $dataBody
-    $null = $clientUdp.Send($clientPacket, $clientPacket.Length, '127.0.0.1', $Port)
-
-    $hostPacket = Receive-PacketType $hostUdp 5
-    if ($hostPacket[8] -ne 5) {
-        throw "Expected ServerHostData (5), got packet type $($hostPacket[8])."
-    }
-    $clientIdBytesBE = [byte[]]$hostPacket[9..12]
-    $forwardBody = [byte[]]::new(4 + $payload.Length)
-    [Array]::Copy($clientIdBytesBE, 0, $forwardBody, 0, 4)
-    [Array]::Copy($payload, 0, $forwardBody, 4, $payload.Length)
-    $forwardPacket = Bytes-Type 4 $forwardBody
-    $null = $hostUdp.Send($forwardPacket, $forwardPacket.Length, '127.0.0.1', $Port)
-
-    $returned = Receive-PacketType $clientUdp 2
-    if ($returned[8] -ne 2) {
-        throw "Expected ServerClientData (2), got packet type $($returned[8])."
-    }
-    $returnedPayload = $returned[25..($returned.Length - 1)]
-    if (($returnedPayload -join ',') -ne ($payload -join ',')) {
-        throw "Relay payload mismatch: $($returnedPayload -join ',')."
+    if (-not $joined.ok -or
+        [string]::IsNullOrWhiteSpace($joined.clientToken) -or
+        [string]::IsNullOrWhiteSpace($joined.rejoinToken) -or
+        [string]::IsNullOrWhiteSpace($joined.controlToken)) {
+        throw "Join room failed: $($joined.error)"
     }
 
-    Start-Sleep -Seconds 2
-    $pausedState = Read-EventUntil $hostReader 'network_state' $true
-    if (-not $pausedState.paused) {
-        throw 'Server did not enter the paused state.'
+    $alreadyJoined = Invoke-Control @{
+        action = 'join_room'
+        protocol = 4
+        roomId = $created.roomId
+        nickname = 'Smoke Client'
+        netId = '4242424242'
+        modVersion = '1.4.0'
+        rejoinToken = $joined.rejoinToken
+    }
+    if (-not $alreadyJoined.ok -or
+        $alreadyJoined.rejoinToken -eq $joined.rejoinToken) {
+        throw 'Private rejoin credential was not rotated.'
     }
 
-    $heartbeat = Bytes-Type 6 $clientToken
-    $null = $clientUdp.Send($heartbeat, $heartbeat.Length, '127.0.0.1', $Port)
-    $hostHeartbeat = Bytes-Type 8 $registerBody
-    $null = $hostUdp.Send($hostHeartbeat, $hostHeartbeat.Length, '127.0.0.1', $Port)
-    Start-Sleep -Milliseconds 700
-    $resumedState = Read-EventUntil $hostReader 'network_state' $false
-    if ($resumedState.paused) {
-        throw 'Server did not leave the paused state.'
-    }
-
-    Write-Control $hostWriter @{
+    $started = Invoke-Control @{
         action = 'set_started'
         hostToken = $created.hostToken
         started = $true
     }
-    $started = Read-ControlUntil $hostReader 'set_started'
-    if (-not $started.ok) { throw "Set started failed: $($started.error)" }
-
-    Write-Control $clientWriter @{
-        action = 'leave_room'
-        clientToken = $joined.clientToken
-        revokeRejoin = $false
-    }
-    $left = Read-ControlUntil $clientReader 'leave_room'
-    if (-not $left.ok) { throw "Leave failed: $($left.error)" }
-
-    $clientLeft = Read-EventUntil $hostReader 'client_left'
-    if ($clientLeft.netId -ne '4242424242') {
-        throw "Unexpected leaving NetId: $($clientLeft.netId)."
+    if (-not $started.ok) {
+        throw "Set started failed: $($started.error)"
     }
 
-    $clientTcp.Dispose()
-
-    $hiddenListTcp = [Net.Sockets.TcpClient]::new('127.0.0.1', $Port)
-    $hiddenListReader = [IO.StreamReader]::new($hiddenListTcp.GetStream())
-    $hiddenListWriter = [IO.StreamWriter]::new($hiddenListTcp.GetStream())
-    $hiddenListWriter.NewLine = "`n"
-    Write-Control $hiddenListWriter @{ action = 'list_rooms'; protocol = 2 }
-    $hiddenList = Read-Control $hiddenListReader
-    if (@($hiddenList.rooms | Where-Object { $_.roomId -eq $created.roomId }).Count -ne 0) {
-        throw 'Started room was exposed to a client without a rejoin credential.'
-    }
-    $hiddenListTcp.Dispose()
-
-    $claimsListTcp = [Net.Sockets.TcpClient]::new('127.0.0.1', $Port)
-    $claimsListReader = [IO.StreamReader]::new($claimsListTcp.GetStream())
-    $claimsListWriter = [IO.StreamWriter]::new($claimsListTcp.GetStream())
-    $claimsListWriter.NewLine = "`n"
-    Write-Control $claimsListWriter @{
+    $privateRoom = Invoke-Control @{
         action = 'list_rooms'
-        protocol = 2
-        rejoinClaims = @(
-            @{
-                roomId = $created.roomId
-                netId = '4242424242'
-                rejoinToken = $joined.rejoinToken
-            }
-        )
+        protocol = 4
     }
-    $claimsList = Read-Control $claimsListReader
-    $recoverableRoom = @($claimsList.rooms | Where-Object { $_.roomId -eq $created.roomId })
-    if ($recoverableRoom.Count -ne 1 -or -not $recoverableRoom[0].rejoinable) {
-        throw 'Started room was not returned to the holder of a valid rejoin credential.'
+    $unclaimed = @($privateRoom.rooms | Where-Object roomId -eq $created.roomId)
+    if ($unclaimed.Count -ne 1 -or
+        -not $unclaimed[0].started -or
+        $unclaimed[0].joinable -or
+        -not $unclaimed[0].rejoinable) {
+        throw 'Started room was not marked private and rejoinable.'
     }
-    $claimsListTcp.Dispose()
-
-    $publicRejoinTcp = [Net.Sockets.TcpClient]::new('127.0.0.1', $Port)
-    $publicRejoinReader = [IO.StreamReader]::new($publicRejoinTcp.GetStream())
-    $publicRejoinWriter = [IO.StreamWriter]::new($publicRejoinTcp.GetStream())
-    $publicRejoinWriter.NewLine = "`n"
-    Write-Control $publicRejoinWriter @{
+    $unauthorizedJoin = Invoke-Control @{
         action = 'join_room'
-        protocol = 2
+        protocol = 4
         roomId = $created.roomId
         nickname = 'Intruder'
         netId = '999999999'
-        modVersion = '1.1.0'
+        modVersion = '1.4.0'
     }
-    $publicRejoin = Read-Control $publicRejoinReader
-    if ($publicRejoin.ok) {
+    if ($unauthorizedJoin.ok -or
+        $unauthorizedJoin.errorCode -ne 'rejoin_denied') {
         throw 'Started room accepted a client without a rejoin credential.'
     }
-    if ($publicRejoin.errorCode -ne 'rejoin_denied') {
-        throw "Unexpected unauthenticated rejoin error code: $($publicRejoin.errorCode)."
-    }
-    $publicRejoinTcp.Dispose()
 
-    $rejoinTcp = [Net.Sockets.TcpClient]::new('127.0.0.1', $Port)
-    $rejoinReader = [IO.StreamReader]::new($rejoinTcp.GetStream())
-    $rejoinWriter = [IO.StreamWriter]::new($rejoinTcp.GetStream())
-    $rejoinWriter.NewLine = "`n"
-    Write-Control $rejoinWriter @{
-        action = 'join_room'
-        protocol = 2
-        roomId = $created.roomId
-        nickname = 'Smoke Client'
-        netId = '4242424242'
-        modVersion = '1.1.0'
-        rejoinToken = $joined.rejoinToken
-    }
-    $rejoined = Read-Control $rejoinReader
-    if (-not $rejoined.ok) {
-        throw "Started-run rejoin with a valid credential failed: $($rejoined.error)"
-    }
-    if ([string]::IsNullOrWhiteSpace($rejoined.rejoinToken) -or
-        $rejoined.rejoinToken -eq $joined.rejoinToken) {
-        throw 'Rejoin credential was not rotated.'
+    $buffer = [byte[]]::new(65536)
+    $control = [Net.WebSockets.ClientWebSocket]::new()
+    $null = $control.ConnectAsync(
+        [Uri]"ws://127.0.0.1:$Port/ws/control?token=$($created.controlToken)",
+        [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+    $initial = Receive-Text $control $buffer
+    if ($initial.Text -notmatch '"event"\s*:\s*"roster"') {
+        throw "WebSocket control did not send an initial roster: $($initial.Text)"
     }
 
-    $rejoinUdp = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 0))
-    $rejoinToken = Decode-Token $rejoined.clientToken
-    $rejoinHeartbeat = Bytes-Type 6 $rejoinToken
-    $null = $rejoinUdp.Send($rejoinHeartbeat, $rejoinHeartbeat.Length, '127.0.0.1', $Port)
-    Start-Sleep -Milliseconds 100
+    $hostData = [Net.WebSockets.ClientWebSocket]::new()
+    $null = $hostData.ConnectAsync(
+        [Uri]"ws://127.0.0.1:$Port/ws/data?token=$($created.controlToken)",
+        [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+    $clientData = [Net.WebSockets.ClientWebSocket]::new()
+    $null = $clientData.ConnectAsync(
+        [Uri]"ws://127.0.0.1:$Port/ws/data?token=$($alreadyJoined.controlToken)",
+        [Threading.CancellationToken]::None).GetAwaiter().GetResult()
 
-    $replaceTcp = [Net.Sockets.TcpClient]::new('127.0.0.1', $Port)
-    $replaceReader = [IO.StreamReader]::new($replaceTcp.GetStream())
-    $replaceWriter = [IO.StreamWriter]::new($replaceTcp.GetStream())
-    $replaceWriter.NewLine = "`n"
-    Write-Control $replaceWriter @{
-        action = 'join_room'
-        protocol = 2
-        roomId = $created.roomId
-        nickname = 'Smoke Client'
-        netId = '4242424242'
-        modVersion = '1.1.0'
-        rejoinToken = $rejoined.rejoinToken
+    $clientReady = Receive-Text $clientData $buffer
+    if ($clientReady.Result.MessageType -ne [Net.WebSockets.WebSocketMessageType]::Text -or
+        $clientReady.Text -notmatch '"event"\s*:\s*"data_ready"') {
+        throw "Client data channel did not receive data_ready: $($clientReady.Text)"
     }
-    $replacing = Read-Control $replaceReader
-    if (-not $replacing.ok) {
-        throw "Replacing an active rejoin session failed: $($replacing.error)"
-    }
-    $rejoiningEvent = Read-EventUntil $hostReader 'client_rejoining'
-    if ($rejoiningEvent.netId -ne '4242424242') {
-        throw "Unexpected client_rejoining NetId: $($rejoiningEvent.netId)."
-    }
-    $rejoinTcp.Dispose()
-    $rejoinUdp.Dispose()
-    $rejoined = $replacing
-    $rejoinTcp = $replaceTcp
-    $rejoinReader = $replaceReader
-    $rejoinUdp = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 0))
-    $rejoinToken = Decode-Token $rejoined.clientToken
-    $rejoinHeartbeat = Bytes-Type 6 $rejoinToken
-    $null = $rejoinUdp.Send($rejoinHeartbeat, $rejoinHeartbeat.Length, '127.0.0.1', $Port)
-    Start-Sleep -Milliseconds 100
-
-    Write-Control $hostWriter @{ action = 'close_room'; hostToken = $created.hostToken }
-    $closed = Read-ControlUntil $hostReader 'close_room'
-    if (-not $closed.ok) { throw "Close failed: $($closed.error)" }
-
-    $closeEvent = Receive-ControlEventUntil $rejoinUdp 'room_closed'
-    if ($closeEvent.reason -notmatch '房主') {
-        throw "Unexpected room-close reason: $($closeEvent.reason)."
+    $peerEvent = Receive-Text $hostData $buffer
+    if ($peerEvent.Result.MessageType -ne [Net.WebSockets.WebSocketMessageType]::Text -or
+        $peerEvent.Text -notmatch '"event"\s*:\s*"peer_connected"' -or
+        $peerEvent.Text -notmatch '4242424242') {
+        throw "Host data channel did not receive peer_connected: $($peerEvent.Text)"
     }
 
-    $resumeTcp = [Net.Sockets.TcpClient]::new('127.0.0.1', $Port)
-    $resumeReader = [IO.StreamReader]::new($resumeTcp.GetStream())
-    $resumeWriter = [IO.StreamWriter]::new($resumeTcp.GetStream())
-    $resumeWriter.NewLine = "`n"
-    Write-Control $resumeWriter @{
-        action = 'resume_client'
-        protocol = 2
-        clientToken = $rejoined.clientToken
+    $clientFrame = [byte[]]::new(5 + 4)
+    $clientFrame[0] = 2
+    Write-BeInt32 $clientFrame 1 0
+    $clientFrame[5] = 1
+    $clientFrame[6] = 2
+    $clientFrame[7] = 3
+    $clientFrame[8] = 4
+    $null = $clientData.SendAsync(
+        [ArraySegment[byte]]::new($clientFrame),
+        [Net.WebSockets.WebSocketMessageType]::Binary,
+        $true,
+        [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+    $segment = [ArraySegment[byte]]::new($buffer)
+    $clientToHost = $hostData.ReceiveAsync(
+        $segment,
+        [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+    if ($clientToHost.MessageType -ne [Net.WebSockets.WebSocketMessageType]::Binary -or
+        (Read-BeUInt64 $buffer 0) -ne 4242424242) {
+        throw 'Client-to-host WebSocket data frame was not relayed correctly.'
     }
-    $resumeRejected = Read-Control $resumeReader
-    if ($resumeRejected.ok -or $resumeRejected.error -notmatch '房间已关闭') {
-        throw 'Closed client session was not rejected as terminal.'
-    }
-    $rejoinTcp.Dispose()
-    $resumeTcp.Dispose()
 
-    Write-Output 'PASS: protocol-v2 enforcement, room discovery, private started-room recovery, credential rotation, active-session replacement, saved slots, TCP/UDP probe, relay traffic, host-side client removal, pause/resume, UDP room-close fallback, terminal reconnect rejection, and host close succeeded.'
-}
-finally {
+    $hostFrame = [byte[]]::new(13 + 3)
+    Write-BeUInt64 $hostFrame 0 4242424242
+    $hostFrame[8] = 2
+    Write-BeInt32 $hostFrame 9 7
+    $hostFrame[13] = 9
+    $hostFrame[14] = 8
+    $hostFrame[15] = 7
+    $null = $hostData.SendAsync(
+        [ArraySegment[byte]]::new($hostFrame),
+        [Net.WebSockets.WebSocketMessageType]::Binary,
+        $true,
+        [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+    $hostToClient = $clientData.ReceiveAsync(
+        $segment,
+        [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+    if ($hostToClient.MessageType -ne [Net.WebSockets.WebSocketMessageType]::Binary -or
+        (Read-BeUInt64 $buffer 0) -ne 1 -or
+        (Read-BeInt32 $buffer 9) -ne 7) {
+        throw 'Host-to-client WebSocket data frame was not relayed correctly.'
+    }
+
+    $closed = Invoke-Control @{
+        action = 'close_room'
+        hostToken = $created.hostToken
+    }
+    if (-not $closed.ok) {
+        throw "Close room failed: $($closed.error)"
+    }
+
+    $empty = Invoke-Control @{
+        action = 'list_rooms'
+        protocol = 4
+    }
+    if (-not $empty.ok -or @($empty.rooms).Count -ne 0) {
+        throw 'Closed room remained in the directory.'
+    }
+
+    Write-Output 'PASS: protocol-4 enforcement, HTTP control, room discovery, saved slots, private rejoin credential rotation, started-room privacy, WebSocket control, bidirectional WebSocket game data, and room close succeeded.'
+} finally {
+    foreach ($activeSocket in @($control, $hostData, $clientData)) {
+        if (-not $activeSocket) {
+            continue
+        }
+        try {
+            if ($activeSocket.State -eq [Net.WebSockets.WebSocketState]::Open) {
+                $null = $activeSocket.CloseAsync(
+                    [Net.WebSockets.WebSocketCloseStatus]::NormalClosure,
+                    'smoke_complete',
+                    [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+            }
+        } catch {
+        }
+        $activeSocket.Dispose()
+    }
     if ($process -and -not $process.HasExited) {
         $process.Kill($true)
         $process.WaitForExit()
     }
 }
-

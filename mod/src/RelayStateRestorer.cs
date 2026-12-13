@@ -1198,12 +1198,43 @@ internal static class RelayStateRestorer
         }
     }
 
+    private static IReadOnlyList<EventModel>? TryGetEventModels(
+        EventSynchronizer synchronizer)
+    {
+        if (AccessTools.Field(
+                typeof(EventSynchronizer),
+                "_events")?.GetValue(synchronizer) is IEnumerable<EventModel> legacyEvents)
+        {
+            return legacyEvents.ToList();
+        }
+        if (AccessTools.Field(
+                typeof(EventSynchronizer),
+                "_playerEvents")?.GetValue(synchronizer) is IEnumerable playerEvents)
+        {
+            List<EventModel> events = new();
+            foreach (object? playerEvent in playerEvents)
+            {
+                if (playerEvent == null ||
+                    AccessTools.Field(
+                        playerEvent.GetType(),
+                        "eventModel")?.GetValue(playerEvent) is not EventModel eventModel)
+                {
+                    return null;
+                }
+                events.Add(eventModel);
+            }
+            return events;
+        }
+        return typeof(EventSynchronizer).GetProperty("Events")
+            ?.GetValue(synchronizer) is IEnumerable<EventModel> currentEvents
+            ? currentEvents.ToList()
+            : null;
+    }
+
     private static void CaptureEventRoom(ref RelayRoomResumeState result)
     {
         EventSynchronizer synchronizer = RunManager.Instance.EventSynchronizer;
-        if (AccessTools.Field(
-                typeof(EventSynchronizer),
-                "_events")?.GetValue(synchronizer) is not IList events ||
+        if (TryGetEventModels(synchronizer) is not { } events ||
             AccessTools.Field(
                 typeof(EventSynchronizer),
                 "_playerVotes")?.GetValue(synchronizer) is not IList votes)
@@ -1575,14 +1606,12 @@ internal static class RelayStateRestorer
         {
             EventSynchronizer synchronizer =
                 RunManager.Instance.EventSynchronizer;
-            if (AccessTools.Field(
-                    typeof(EventSynchronizer),
-                    "_events")?.GetValue(synchronizer) is IList events &&
+            if (TryGetEventModels(synchronizer) is { } events &&
                 events.Count >= state.eventPlayers.Count)
             {
                 for (int i = 0; i < state.eventPlayers.Count; i++)
                 {
-                    EventModel eventModel = (EventModel)events[i]!;
+                    EventModel eventModel = events[i];
                     RelayEventPlayerResumeState saved =
                         state.eventPlayers[i];
                     if (eventModel.CurrentOptions.Count == 0 &&

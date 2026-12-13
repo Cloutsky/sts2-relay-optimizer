@@ -1,5 +1,4 @@
 using System.Text;
-using System.Net.Sockets;
 
 namespace Sts2RelayServer;
 
@@ -42,12 +41,6 @@ internal static class Program
             WebRelayServer server = new(config);
             await server.RunAsync(cancellation.Token);
             return 0;
-        }
-        catch (SocketException error)
-        {
-            Console.Error.WriteLine($"无法监听 HTTP/UDP {config.ListenPort}：{error.Message}");
-            Console.Error.WriteLine("请确认 HTTP 控制端口和 UDP 中转端口均已放行。");
-            return 1;
         }
         catch (Exception error)
         {

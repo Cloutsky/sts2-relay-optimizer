@@ -1,4 +1,3 @@
-using System.Net;
 using System.Net.Http.Json;
 using System.Net.WebSockets;
 using System.Text;
@@ -25,13 +24,12 @@ internal sealed record RelayRoomInfo(
     bool Started,
     bool Rejoinable,
     int ReservedPlayers,
-    int RelayPort,
     IReadOnlyList<RelayPlayerInfo> Players,
     IReadOnlyList<RelaySavedSlot> SavedSlots);
 
 internal sealed record RelayConnectionTestResult(
-    bool TcpReachable,
-    bool UdpReachable,
+    bool ControlReachable,
+    bool DataReachable,
     int RoomCount,
     string Message);
 
@@ -221,7 +219,7 @@ internal static class RelayApi
                 true,
                 true,
                 rooms.Count,
-                $"连接成功：HTTP 控制面与 WebSocket/ENet 中继配置可用，当前有 {rooms.Count} 个可加入房间。");
+                $"连接成功：HTTP 控制面与 WebSocket 数据通道可用，当前有 {rooms.Count} 个可加入房间。");
         }
         catch (Exception error)
         {
@@ -276,7 +274,6 @@ internal static class RelayApi
             ReadBool(item, "started"),
             ReadBool(item, "rejoinable"),
             ReadInt(item, "reservedPlayers", 0),
-            ReadInt(item, "relayPort", 0),
             players,
             savedSlots);
     }
@@ -331,8 +328,8 @@ internal static class RelayApi
 
     internal static Uri BuildUri(string host, int port, string pathAndQuery)
     {
-        string authority = IPAddress.TryParse(host, out IPAddress? address) &&
-                           address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6
+        string authority = host.Contains(':') &&
+                           !host.StartsWith("[", StringComparison.Ordinal)
             ? $"[{host}]"
             : host;
         return new Uri($"http://{authority}:{port}{pathAndQuery}");
