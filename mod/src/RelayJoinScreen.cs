@@ -18,12 +18,14 @@ internal static class RelayJoinScreen
     {
         private static bool Prefix(NJoinFriendScreen __instance)
         {
+            SetTitle(
+                __instance,
+                ResolveTitle(RelayConfig.IsUsable));
             if (!RelayConfig.IsUsable)
             {
                 return true;
             }
 
-            SetTitle(__instance, "选择服务器上的房间");
             __instance.GetNode<Control>("%LoadingOverlay").Visible = false;
             _ = TaskHelper.RunSafely(ShowRoomsAsync(__instance));
             return false;
@@ -64,6 +66,10 @@ internal static class RelayJoinScreen
                 RelayConfig.ServerHost,
                 RelayConfig.ServerPort,
                 CancellationToken.None);
+            RelayRejoinStore.PruneMissingRooms(
+                RelayConfig.ServerHost,
+                RelayConfig.ServerPort,
+                rooms.Select(room => room.RoomId));
             rooms = await ResolveSavedSlotNamesAsync(rooms, CancellationToken.None);
             rooms = RelayRoomCatalog.Replace(rooms);
         }
@@ -72,7 +78,13 @@ internal static class RelayJoinScreen
             RelayLog.Warn($"读取中转房间失败：{error.Message}");
             rooms = Array.Empty<RelayRoomInfo>();
             noRooms.SetTextAutoSize(
-                $"无法连接联机优化服务器\n{RelayApi.DescribeConnectionError(error, RelayConfig.ServerHost, RelayConfig.ServerPort)}");
+                RelayText.Get(
+                    "join.connection_failed",
+                    RelayApi.DescribeConnectionError(
+                        error,
+                        RelayConfig.ServerHost,
+                        RelayConfig.ServerPort)));
+            RelayText.ApplyFont(noRooms);
         }
 
         if (!GodotObject.IsInstanceValid(screen) || !screen.IsInsideTree())
@@ -98,7 +110,8 @@ internal static class RelayJoinScreen
         noRooms.Visible = buttonContainer.GetChildCount() == 0 && rooms.Count == 0;
         if (!noRooms.Visible && buttonContainer.GetChildCount() == 0)
         {
-            noRooms.SetTextAutoSize("当前服务器没有可加入房间");
+            noRooms.SetTextAutoSize(RelayText.Get("join.no_rooms"));
+            RelayText.ApplyFont(noRooms);
             noRooms.Visible = true;
         }
         ActiveScreenContext.Instance.Update();
@@ -133,6 +146,8 @@ internal static class RelayJoinScreen
                 RelayConfig.EffectiveNickname;
             RelayNameDirectory.Register(netId, localName);
             string? rejoinToken =
+                room.ReconnectEnabled &&
+                RelayConfig.ReconnectEnabled &&
                 room.Rejoinable &&
                 RelayRejoinStore.TryGet(
                     RelayConfig.ServerHost,
@@ -160,7 +175,9 @@ internal static class RelayJoinScreen
 
     private static ulong? ResolveJoinNetId(RelayRoomInfo room)
     {
-        if (room.Rejoinable &&
+        if (room.ReconnectEnabled &&
+            RelayConfig.ReconnectEnabled &&
+            room.Rejoinable &&
             RelayRejoinStore.TryGet(
                 RelayConfig.ServerHost,
                 RelayConfig.ServerPort,
@@ -180,7 +197,9 @@ internal static class RelayJoinScreen
             .ToList();
         if (candidates.Count == 0)
         {
-            RelayUi.ShowMessage("无法接替存档", "该多人存档只有房主槽位，没有可供加入的玩家槽位。");
+            RelayUi.ShowMessage(
+                RelayText.Get("save.only_host.title"),
+                RelayText.Get("save.only_host.body"));
             return null;
         }
 
@@ -218,8 +237,11 @@ internal static class RelayJoinScreen
         if (nameMatches.Count > 1)
         {
             RelayUi.ShowMessage(
-                "同名玩家冲突",
-                $"存档中有 {nameMatches.Count} 个玩家都叫“{nickname}”。为避免接管错误角色，当前不会自动加入。");
+                RelayText.Get("save.duplicate.title"),
+                RelayText.Get(
+                    "save.duplicate.body",
+                    nameMatches.Count,
+                    nickname));
             return null;
         }
 
@@ -227,8 +249,8 @@ internal static class RelayJoinScreen
             "\n",
             candidates.Select(slot => $"· {slot.Name}（{slot.Character}）"));
         RelayUi.ShowMessage(
-            "没有匹配的存档槽位",
-            $"当前昵称“{nickname}”没有对应的存档槽位。存档中的玩家：\n{available}");
+            RelayText.Get("save.no_match.title"),
+            RelayText.Get("save.no_match.body", nickname, available));
         return null;
     }
 
@@ -272,7 +294,28 @@ internal static class RelayJoinScreen
         if (screen.GetNodeOrNull<MegaLabel>("TitleLabel") is { } title)
         {
             title.SetTextAutoSize(text);
+            RelayText.ApplyFont(title);
         }
+    }
+
+    internal static string ResolveTitle(bool relayEnabled) =>
+        ResolveTitleForLanguage(
+            relayEnabled,
+            MegaCrit.Sts2.Core.Localization.LocManager.Instance?.Language);
+
+    internal static string ResolveTitleForLanguage(
+        bool relayEnabled,
+        string? language)
+    {
+        if (relayEnabled)
+        {
+            return RelayText.GetForLanguage(
+                language,
+                "join.title.server");
+        }
+        return RelayText.GetForLanguage(
+            language,
+            "join.title.vanilla");
     }
 }
 

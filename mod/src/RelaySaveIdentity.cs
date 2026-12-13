@@ -16,8 +16,6 @@ namespace Sts2RelayOptimizer;
 internal static class RelaySaveIdentity
 {
     private static readonly AsyncLocal<HistoryIdentity?> HistoryOverride = new();
-    private static long? _canonicalizedRunStart;
-    private static SerializableRun? _canonicalizedRun;
 
     public static IDisposable BeginHistoryScope(RunHistory history)
     {
@@ -60,14 +58,8 @@ internal static class RelaySaveIdentity
         return TryGetLiveClientPlayerId(null, out playerId);
     }
 
-    public static void CanonicalizeForLocalPersistence(ref SerializableRun run)
+    public static void PrepareForLocalPersistence(ref SerializableRun run)
     {
-        if (_canonicalizedRunStart == run.StartTime &&
-            _canonicalizedRun != null)
-        {
-            run = _canonicalizedRun;
-            return;
-        }
         if (!RelayConfig.IsUsable ||
             run.PlatformType != PlatformType.None ||
             run.Players.Count == 0)
@@ -77,32 +69,14 @@ internal static class RelaySaveIdentity
 
         List<ulong> playerIds = run.Players.Select(player => player.NetId).ToList();
         if (!TryGetLiveClientPlayerId(playerIds, out ulong localPlayerId) ||
-            localPlayerId == 1 ||
-            !playerIds.Contains(1UL))
+            localPlayerId == 1)
         {
             return;
         }
 
-        try
-        {
-            Dictionary<ulong, ulong> mapping = new()
-            {
-                [1] = localPlayerId,
-                [localPlayerId] = 1
-            };
-            run = RemapSerializableRun(run, mapping);
-            _canonicalizedRunStart = run.StartTime;
-            _canonicalizedRun = run;
-            RelaySaveSlots.MarkLocalHistoryCanonicalized(
-                run.StartTime,
-                localPlayerId);
-            RelayLog.Info(
-                $"客机通关记录已规范化：本机 {localPlayerId} 映射为 1，原房主 1 映射为 {localPlayerId}。");
-        }
-        catch (Exception error)
-        {
-            RelayLog.Error($"规范化客机通关记录失败：{error}");
-        }
+        // Keep network IDs stable for game-over badges and live player matching.
+        // Local attribution is handled through PlatformUtil and the slot ledger.
+        RelaySaveSlots.RememberLocalPlayerIdentity(run.StartTime, localPlayerId);
     }
 
     internal static JsonNode RemapPlayerIds(
@@ -116,23 +90,6 @@ internal static class RelaySaveIdentity
             : root;
         ReplaceIds(target, mapping);
         return target;
-    }
-
-    private static SerializableRun RemapSerializableRun(
-        SerializableRun run,
-        IReadOnlyDictionary<ulong, ulong> mapping)
-    {
-        JsonNode root = JsonNode.Parse(SaveManager.ToJson(run))
-            ?? throw new InvalidDataException("无法读取多人存档 JSON。");
-        JsonNode remapped = RemapPlayerIds(root, mapping, clone: false);
-        ReadSaveResult<SerializableRun> rebuilt =
-            SaveManager.FromJson<SerializableRun>(remapped.ToJsonString());
-        if (!rebuilt.Success || rebuilt.SaveData == null)
-        {
-            throw new InvalidDataException(
-                rebuilt.ErrorMessage ?? "多人存档重映射后无法读取。");
-        }
-        return rebuilt.SaveData;
     }
 
     private static HistoryIdentity? ResolveHistoryIdentity(RunHistory history)
@@ -153,7 +110,6 @@ internal static class RelaySaveIdentity
                 ? savedPlayerId
                 : null;
         bool locallyCanonicalized =
-            _canonicalizedRunStart == history.StartTime ||
             RelaySaveSlots.IsLocalHistoryCanonicalized(history.StartTime);
         if (locallyCanonicalized)
         {
@@ -389,7 +345,7 @@ internal static class RelaySaveIdentityPatches
     {
         private static void Prefix(ref SerializableRun serializableRun)
         {
-            RelaySaveIdentity.CanonicalizeForLocalPersistence(
+            RelaySaveIdentity.PrepareForLocalPersistence(
                 ref serializableRun);
         }
     }
@@ -401,7 +357,7 @@ internal static class RelaySaveIdentityPatches
     {
         private static void Prefix(ref SerializableRun run)
         {
-            RelaySaveIdentity.CanonicalizeForLocalPersistence(ref run);
+            RelaySaveIdentity.PrepareForLocalPersistence(ref run);
         }
     }
 

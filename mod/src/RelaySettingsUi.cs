@@ -26,9 +26,9 @@ internal static class RelaySettingsUi
             Button button = new()
             {
                 Name = ButtonName,
-                Text = "联机优化设置",
+                Text = RelayText.Get("settings.button"),
                 FocusMode = Control.FocusModeEnum.All,
-                TooltipText = "配置自定义服务器、断线重连和联机昵称",
+                TooltipText = RelayText.Get("settings.button.tooltip"),
                 ZIndex = 20,
                 AnchorLeft = 1,
                 AnchorRight = 1,
@@ -67,6 +67,7 @@ internal static class RelaySettingsUi
             {
                 button.AddThemeFontOverride("font", font);
             }
+            RelayText.ApplyFont(button);
             button.Connect(BaseButton.SignalName.Pressed, Callable.From(() => Open(__instance)));
             __instance.AddChild(button);
             UpdateButtonVisibility(__instance);
@@ -114,6 +115,9 @@ internal static class RelaySettingsUi
             return;
         }
 
+        button.Text = RelayText.Get("settings.button");
+        button.TooltipText = RelayText.Get("settings.button.tooltip");
+        RelayText.ApplyFont(button);
         button.Visible = ActiveScreenContext.Instance.GetCurrentScreen() is
             NMainMenu or NMultiplayerSubmenu;
     }
@@ -178,6 +182,7 @@ internal static class RelaySettingsUi
         {
             panel.AddThemeFontOverride("font", screenFont);
         }
+        RelayText.ApplyFont(panel);
         center.AddChild(panel);
 
         MarginContainer margin = new();
@@ -193,7 +198,7 @@ internal static class RelaySettingsUi
 
         Label title = new()
         {
-            Text = "杀戮尖塔 2 · 联机优化",
+            Text = RelayText.Get("settings.title"),
             HorizontalAlignment = HorizontalAlignment.Center
         };
         title.AddThemeFontSizeOverride("font_size", 26);
@@ -201,36 +206,36 @@ internal static class RelaySettingsUi
 
         Label description = new()
         {
-            Text = "自定义服务器与断线重连相互独立。启用自定义服务器时，加入页面显示服务器房间；断线重连同时适用于 Steam 联机和自定义服务器联机。修改设置后请重新创建房间。",
+            Text = RelayText.Get("settings.description"),
             AutowrapMode = TextServer.AutowrapMode.WordSmart
         };
         body.AddChild(description);
 
         CheckButton customServerEnabled = new()
         {
-            Text = "启用自定义服务器",
+            Text = RelayText.Get("settings.enable_relay"),
             ButtonPressed = RelayConfig.Enabled
         };
         body.AddChild(customServerEnabled);
 
         CheckButton reconnectEnabled = new()
         {
-            Text = "启用断线重连（实验性）",
+            Text = RelayText.Get("settings.enable_rejoin"),
             ButtonPressed = RelayConfig.ReconnectEnabled,
-            TooltipText = "断线重连需要同一房间内的所有玩家都开启此选项。任意一名玩家关闭时，无法保证断线后恢复。"
+            TooltipText = RelayText.Get("settings.rejoin.tooltip")
         };
         body.AddChild(reconnectEnabled);
 
-        body.AddChild(LabelText("服务器 IP 或域名"));
+        body.AddChild(LabelText(RelayText.Get("settings.host_label")));
         LineEdit host = new()
         {
             Text = RelayConfig.ServerHost,
-            PlaceholderText = "例如 203.0.113.10 或 relay.example.com",
+            PlaceholderText = RelayText.Get("settings.host.placeholder"),
             CustomMinimumSize = new Vector2(0, 38)
         };
         body.AddChild(host);
 
-        body.AddChild(LabelText("服务器端口"));
+        body.AddChild(LabelText(RelayText.Get("settings.port_label")));
         SpinBox port = new()
         {
             MinValue = 1,
@@ -241,13 +246,13 @@ internal static class RelaySettingsUi
         };
         body.AddChild(port);
 
-        body.AddChild(LabelText("联机显示昵称"));
+        body.AddChild(LabelText(RelayText.Get("settings.nickname_label")));
         LineEdit nickname = new()
         {
             Text = string.IsNullOrWhiteSpace(RelayConfig.ConfiguredNickname)
                 ? RelayConfig.ResolveDefaultNickname()
                 : RelayConfig.ConfiguredNickname,
-            PlaceholderText = "默认为 Steam 用户名",
+            PlaceholderText = RelayText.Get("settings.nickname.placeholder"),
             MaxLength = 32,
             CustomMinimumSize = new Vector2(0, 38)
         };
@@ -277,7 +282,7 @@ internal static class RelaySettingsUi
 
         Button close = new()
         {
-            Text = "关闭",
+            Text = RelayText.Get("settings.close"),
             CustomMinimumSize = new Vector2(120, 42)
         };
         close.Connect(BaseButton.SignalName.Pressed, Callable.From(() => layer.QueueFree()));
@@ -285,7 +290,7 @@ internal static class RelaySettingsUi
 
         Button test = new()
         {
-            Text = "测试连接",
+            Text = RelayText.Get("settings.test"),
             CustomMinimumSize = new Vector2(140, 42)
         };
         test.Connect(BaseButton.SignalName.Pressed, Callable.From(() =>
@@ -296,7 +301,7 @@ internal static class RelaySettingsUi
 
         Button save = new()
         {
-            Text = "保存",
+            Text = RelayText.Get("settings.save"),
             CustomMinimumSize = new Vector2(120, 42)
         };
         save.Connect(BaseButton.SignalName.Pressed, Callable.From(() =>
@@ -318,7 +323,7 @@ internal static class RelaySettingsUi
             }
             if (string.IsNullOrWhiteSpace(nicknameText))
             {
-                error.Text = "昵称不能为空。";
+                error.Text = RelayText.Get("settings.nickname_required");
                 return;
             }
 
@@ -342,6 +347,7 @@ internal static class RelaySettingsUi
         customServerEnabled.Toggled += _ => UpdateServerControls();
         UpdateServerControls();
 
+        RelayText.ApplyFonts(layer);
         game.AddChild(layer);
     }
 
@@ -364,7 +370,7 @@ internal static class RelaySettingsUi
         }
 
         error.Text = string.Empty;
-        status.Text = "正在测试 HTTP 控制面与 WebSocket 数据通道...";
+        status.Text = RelayText.Get("settings.testing");
         status.Modulate = new Color(0.85f, 0.85f, 0.85f);
         testButton.Disabled = true;
         try

@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 
 namespace Sts2RelayOptimizer;
 
@@ -17,13 +18,29 @@ internal static class RelayNameDirectory
 
     public static void EndSession()
     {
-        Interlocked.Decrement(ref _activeSessions);
+        while (true)
+        {
+            int current = Volatile.Read(ref _activeSessions);
+            if (current <= 0 ||
+                Interlocked.CompareExchange(
+                    ref _activeSessions,
+                    current - 1,
+                    current) == current)
+            {
+                return;
+            }
+        }
     }
 
     public static void Register(ulong netId, string? name)
     {
         string sanitized = RelayConfig.SanitizeNickname(name);
-        if (netId == 0 || string.IsNullOrWhiteSpace(sanitized))
+        if (netId == 0 ||
+            string.IsNullOrWhiteSpace(sanitized) ||
+            string.Equals(
+                sanitized,
+                netId.ToString(CultureInfo.InvariantCulture),
+                StringComparison.Ordinal))
         {
             return;
         }

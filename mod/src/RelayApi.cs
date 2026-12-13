@@ -23,6 +23,7 @@ internal sealed record RelayRoomInfo(
     bool Joinable,
     bool Started,
     bool Rejoinable,
+    bool ReconnectEnabled,
     int ReservedPlayers,
     IReadOnlyList<RelayPlayerInfo> Players,
     IReadOnlyList<RelaySavedSlot> SavedSlots);
@@ -60,7 +61,10 @@ internal static class RelayRoomCatalog
             RoomsByDisplayId.Clear();
             foreach (RelayRoomInfo room in rooms)
             {
-                if ((!room.Joinable && !room.Rejoinable) ||
+                bool canRejoin =
+                    room.ReconnectEnabled &&
+                    room.Rejoinable;
+                if ((!room.Joinable && !canRejoin) ||
                     (room.Joinable && room.Players.Count >= room.MaxPlayers))
                 {
                     continue;
@@ -70,10 +74,10 @@ internal static class RelayRoomCatalog
                 RoomsById[room.RoomId] = room;
                 ulong displayId = MakeDisplayId(room.RoomId);
                 RoomsByDisplayId[displayId] = room;
-                string mode = room.Rejoinable
-                    ? "重连"
+                string mode = room.Started && canRejoin
+                    ? RelayText.Get("room.mode.reconnect")
                     : room.SavedSlots.Count > 0
-                        ? "存档"
+                        ? RelayText.Get("room.mode.saved")
                         : string.Empty;
                 DisplayNames[displayId] =
                     $"{(mode.Length > 0 ? mode + " · " : string.Empty)}{room.HostName} · {room.RoomName} · {room.PlayerCount}/{room.MaxPlayers}";
@@ -157,6 +161,7 @@ internal static class RelayRoomCatalog
 
 internal static class RelayApi
 {
+    private const int MaxControlResponseBytes = 8 * 1024 * 1024;
     internal static readonly JsonSerializerOptions JsonOptions = new()
     {
         Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
@@ -219,7 +224,7 @@ internal static class RelayApi
                 true,
                 true,
                 rooms.Count,
-                $"连接成功：HTTP 控制面与 WebSocket 数据通道可用，当前有 {rooms.Count} 个可加入房间。");
+                RelayText.Get("api.connected", rooms.Count));
         }
         catch (Exception error)
         {
@@ -227,7 +232,9 @@ internal static class RelayApi
                 false,
                 false,
                 0,
-                $"HTTP 控制面连接失败：{DescribeConnectionError(error, host, port)}");
+                RelayText.Get(
+                    "api.control_failed",
+                    DescribeConnectionError(error, host, port)));
         }
     }
 
@@ -273,6 +280,7 @@ internal static class RelayApi
             ReadBool(item, "joinable"),
             ReadBool(item, "started"),
             ReadBool(item, "rejoinable"),
+            ReadBool(item, "reconnectEnabled"),
             ReadInt(item, "reservedPlayers", 0),
             players,
             savedSlots);
@@ -287,17 +295,21 @@ internal static class RelayApi
         }
         if (current is OperationCanceledException or TimeoutException)
         {
-            return $"{host}:{port} 连接超时。检查服务器地址、HTTP 端口和防火墙。";
+            return RelayText.Get("api.timeout", host, port);
         }
         if (current is HttpRequestException request)
         {
-            return $"{host}:{port} HTTP 连接失败：{request.Message}";
+            return RelayText.Get(
+                "api.http_failed",
+                host,
+                port,
+                RelayText.SafeMessage(request.Message));
         }
         if (current is IOException)
         {
-            return current.Message;
+            return RelayText.SafeMessage(current.Message);
         }
-        return $"{current.GetType().Name}: {current.Message}";
+        return $"{current.GetType().Name}: {RelayText.SafeMessage(current.Message)}";
     }
 
     public static async Task<JsonElement> PostControlAsync(
@@ -312,10 +324,15 @@ internal static class RelayApi
             request,
             JsonOptions,
             cancellationToken);
-        string body = await response.Content.ReadAsStringAsync(cancellationToken);
+        string body = await ReadBodyLimitedAsync(
+            response.Content,
+            MaxControlResponseBytes,
+            cancellationToken);
         if (string.IsNullOrWhiteSpace(body))
         {
-            throw new IOException($"服务器返回 HTTP {(int)response.StatusCode}，响应为空。");
+            throw new IOException(RelayText.Get(
+                "api.empty_response",
+                (int)response.StatusCode));
         }
         using JsonDocument document = JsonDocument.Parse(body);
         JsonElement root = document.RootElement.Clone();
@@ -324,6 +341,35 @@ internal static class RelayApi
             EnsureOk(root);
         }
         return root;
+    }
+
+    private static async Task<string> ReadBodyLimitedAsync(
+        HttpContent content,
+        int maxBytes,
+        CancellationToken cancellationToken)
+    {
+        await using Stream stream =
+            await content.ReadAsStreamAsync(cancellationToken);
+        using MemoryStream buffer = new();
+        byte[] chunk = new byte[16 * 1024];
+        while (true)
+        {
+            int read = await stream.ReadAsync(chunk, cancellationToken);
+            if (read == 0)
+            {
+                break;
+            }
+            buffer.Write(chunk, 0, read);
+            if (buffer.Length > maxBytes)
+            {
+                throw new InvalidDataException(
+                    $"Relay control response exceeded {maxBytes} bytes.");
+            }
+        }
+        return Encoding.UTF8.GetString(
+            buffer.GetBuffer(),
+            0,
+            (int)buffer.Length);
     }
 
     internal static Uri BuildUri(string host, int port, string pathAndQuery)
@@ -346,14 +392,16 @@ internal static class RelayApi
         string message = root.ValueKind == JsonValueKind.Object &&
                          root.TryGetProperty("error", out JsonElement error) &&
                          error.ValueKind == JsonValueKind.String
-            ? error.GetString() ?? "服务器拒绝请求"
-            : "服务器拒绝请求";
+            ? error.GetString() ?? RelayText.Get("api.rejected")
+            : RelayText.Get("api.rejected");
         string code = root.ValueKind == JsonValueKind.Object &&
                       root.TryGetProperty("errorCode", out JsonElement codeValue) &&
                       codeValue.ValueKind == JsonValueKind.String
             ? codeValue.GetString() ?? string.Empty
             : string.Empty;
-        throw new RelayServerRejectedException(message, code);
+        throw new RelayServerRejectedException(
+            RelayText.ServerError(code, message),
+            code);
     }
 
     public static string ReadString(JsonElement value, string property) =>
@@ -376,6 +424,7 @@ internal static class RelayApi
 
 internal sealed class RelayControlConnection : IAsyncDisposable
 {
+    private const int MaxControlMessageBytes = 1024 * 1024;
     private readonly string _host;
     private readonly int _port;
     private readonly Func<JsonObject> _resumeRequest;
@@ -425,7 +474,14 @@ internal sealed class RelayControlConnection : IAsyncDisposable
                 bytes.AsMemory(),
                 WebSocketMessageType.Text,
                 endOfMessage: true,
-                cancellationToken);
+                cancellationToken)
+                .AsTask()
+                .WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
+        }
+        catch
+        {
+            _socket?.Abort();
+            throw;
         }
         finally
         {
@@ -492,6 +548,11 @@ internal sealed class RelayControlConnection : IAsyncDisposable
                     break;
                 }
                 message.Write(buffer, 0, result.Count);
+                if (message.Length > MaxControlMessageBytes)
+                {
+                    throw new InvalidDataException(
+                        $"WebSocket control message exceeded {MaxControlMessageBytes} bytes.");
+                }
                 if (!result.EndOfMessage)
                 {
                     continue;
@@ -579,14 +640,17 @@ internal sealed class RelayControlConnection : IAsyncDisposable
         {
             if (socket.State == WebSocketState.Open)
             {
+                using CancellationTokenSource closeTimeout =
+                    new(TimeSpan.FromSeconds(2));
                 await socket.CloseAsync(
                     WebSocketCloseStatus.NormalClosure,
                     "client_closed",
-                    CancellationToken.None);
+                    closeTimeout.Token);
             }
         }
         catch
         {
+            socket.Abort();
         }
         socket.Dispose();
     }

@@ -11,6 +11,42 @@ namespace Sts2RelayOptimizer;
 
 internal static class RelayPatches
 {
+    [HarmonyPatch(typeof(PeerVersionInfo), nameof(PeerVersionInfo.LocalDefault))]
+    private static class RelayVersionClassificationPatch
+    {
+        private const string RelayModPrefix = "sts2_relay_optimizer-";
+
+        private static void Postfix(ref PeerVersionInfo __result)
+        {
+            List<string>? gameplayMods = __result.gameplayAffectingMods;
+            if (gameplayMods == null)
+            {
+                return;
+            }
+            List<string> relayMods = gameplayMods
+                .Where(entry => entry.StartsWith(
+                    RelayModPrefix,
+                    StringComparison.Ordinal))
+                .ToList();
+            if (relayMods.Count == 0)
+            {
+                return;
+            }
+
+            gameplayMods.RemoveAll(entry => entry.StartsWith(
+                RelayModPrefix,
+                StringComparison.Ordinal));
+            __result.otherMods ??= new List<string>();
+            foreach (string relayMod in relayMods)
+            {
+                if (!__result.otherMods.Contains(relayMod, StringComparer.Ordinal))
+                {
+                    __result.otherMods.Add(relayMod);
+                }
+            }
+        }
+    }
+
     [HarmonyPatch(typeof(NetHostGameService), nameof(NetHostGameService.StartSteamHost))]
     private static class SteamHostToRelayPatch
     {
@@ -61,15 +97,15 @@ internal static class RelayPatches
                 return false;
             }
 
-            if (RelayRoomCatalog.TryGetDisplayName(playerId, out string roomName))
-            {
-                __result = roomName;
-                return false;
-            }
-
             if (RelayNameDirectory.TryGet(playerId, out string name))
             {
                 __result = name;
+                return false;
+            }
+
+            if (RelayRoomCatalog.TryGetDisplayName(playerId, out string roomName))
+            {
+                __result = roomName;
                 return false;
             }
 

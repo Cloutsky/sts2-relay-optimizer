@@ -285,6 +285,9 @@ try
     Type platformUtilType = game.GetType(
         "MegaCrit.Sts2.Core.Platform.PlatformUtil",
         throwOnError: true)!;
+    Type peerVersionInfoType = game.GetType(
+        "MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo",
+        throwOnError: true)!;
     bool forcedEndTurnPatched = patchedMethods.Any(method =>
         method.DeclaringType == playerCmdType &&
         method.Name == "EndTurn");
@@ -392,6 +395,109 @@ try
         patchedMethods.Any(method =>
             method.DeclaringType == platformUtilType &&
             method.Name == "GetLocalPlayerId");
+    bool nonGameplayClassificationPatched =
+        patchedMethods.Any(method =>
+            method.DeclaringType == peerVersionInfoType &&
+            method.Name == "LocalDefault");
+    Type relayNameDirectoryType = mod.GetType(
+        "Sts2RelayOptimizer.RelayNameDirectory",
+        throwOnError: true)!;
+    Type relayJoinScreenType = mod.GetType(
+        "Sts2RelayOptimizer.RelayJoinScreen",
+        throwOnError: true)!;
+    MethodInfo resolveJoinTitle = relayJoinScreenType.GetMethod(
+        "ResolveTitleForLanguage",
+        BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)!;
+    Type platformType = game.GetType(
+        "MegaCrit.Sts2.Core.Platform.PlatformType",
+        throwOnError: true)!;
+    MethodInfo registerRelayName = relayNameDirectoryType.GetMethod(
+        "Register",
+        BindingFlags.Static | BindingFlags.Public)!;
+    MethodInfo tryGetRelayName = relayNameDirectoryType.GetMethod(
+        "TryGet",
+        BindingFlags.Static | BindingFlags.Public)!;
+    MethodInfo getRawPlayerName = platformUtilType.GetMethod(
+        "GetPlayerNameRaw",
+        BindingFlags.Static | BindingFlags.Public)!;
+    object platformNone = Enum.Parse(platformType, "None");
+    registerRelayName.Invoke(null, new object[] { 999UL, "Named Client" });
+    string namedPlayer = (string)getRawPlayerName.Invoke(
+        null,
+        new[] { platformNone, (object)999UL })!;
+    registerRelayName.Invoke(
+        null,
+        new object[] { 998UL, "998" });
+    object?[] numericNameArguments = { 998UL, string.Empty };
+    bool numericNameRejected =
+        !(bool)tryGetRelayName.Invoke(null, numericNameArguments)!;
+    bool nameDirectoryHealthy =
+        namedPlayer == "Named Client" &&
+        numericNameRejected;
+    string relayJoinTitle = (string)resolveJoinTitle.Invoke(
+        null,
+        new object[] { true, "zhs" })!;
+    string vanillaJoinTitle = (string)resolveJoinTitle.Invoke(
+        null,
+        new object[] { false, "zhs" })!;
+    bool joinTitleRestored =
+        relayJoinTitle == "选择服务器上的房间" &&
+        vanillaJoinTitle != relayJoinTitle;
+    Type rejoinPolicyType = mod.GetType(
+        "Sts2RelayOptimizer.RelayRejoinPolicy",
+        throwOnError: true)!;
+    MethodInfo? setRejoinPolicy = rejoinPolicyType.GetMethod(
+        "Set",
+        BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+    MethodInfo? applyRejoinPolicy = rejoinPolicyType.GetMethod(
+        "ApplyState",
+        BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+    bool roomReconnectPolicy =
+        setRejoinPolicy != null &&
+        applyRejoinPolicy != null &&
+        rejoinPolicyType.GetProperty(
+            "Enabled",
+            BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public) != null;
+    Type relayTextType = mod.GetType(
+        "Sts2RelayOptimizer.RelayText",
+        throwOnError: true)!;
+    MethodInfo getLocalizedText = relayTextType.GetMethod(
+        "GetForLanguage",
+        BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)!;
+    string englishSettingsText = (string)getLocalizedText.Invoke(
+        null,
+        new object[]
+        {
+            "eng",
+            "settings.button",
+            Array.Empty<object>()
+        })!;
+    string chineseSettingsText = (string)getLocalizedText.Invoke(
+        null,
+        new object[]
+        {
+            "zhs",
+            "settings.button",
+            Array.Empty<object>()
+        })!;
+    Type fontManagerType = game.GetType(
+        "MegaCrit.Sts2.Core.Localization.Fonts.FontManager",
+        throwOnError: true)!;
+    MethodInfo needsFontSubstitution = fontManagerType.GetMethod(
+        "NeedsFontSubstitution",
+        BindingFlags.Static | BindingFlags.Public)!;
+    bool localizationAndFont =
+        englishSettingsText == "Relay Settings" &&
+        chineseSettingsText == "联机优化设置" &&
+        (bool)needsFontSubstitution.Invoke(null, new object[] { "zhs" })!;
+    MethodInfo safeMessage = relayTextType.GetMethod(
+        "SafeMessageForLanguage",
+        BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)!;
+    string englishFallback = (string)safeMessage.Invoke(
+        null,
+        new object[] { "eng", "内部错误" })!;
+    bool englishTextIsClean = !englishFallback.Any(character =>
+        character is >= '\u3400' and <= '\u9fff');
 
     Type resumeMessageType = mod.GetType(
         "Sts2RelayOptimizer.RelayRunResumeMessage",
@@ -415,6 +521,87 @@ try
         roomStateType.GetField("shopPlayers") != null &&
         roomStateType.GetField("treasureRelics") != null &&
         roomStateType.GetField("treasureVotes") != null;
+    Type playerInfoType = mod.GetType(
+        "Sts2RelayOptimizer.RelayPlayerInfo",
+        throwOnError: true)!;
+    Type savedSlotInfoType = mod.GetType(
+        "Sts2RelayOptimizer.RelaySavedSlot",
+        throwOnError: true)!;
+    Type roomInfoType = mod.GetType(
+        "Sts2RelayOptimizer.RelayRoomInfo",
+        throwOnError: true)!;
+    Type roomCatalogType = mod.GetType(
+        "Sts2RelayOptimizer.RelayRoomCatalog",
+        throwOnError: true)!;
+    System.Collections.IList roomPlayers =
+        (System.Collections.IList)Activator.CreateInstance(
+            typeof(List<>).MakeGenericType(playerInfoType))!;
+    roomPlayers.Add(Activator.CreateInstance(
+        playerInfoType,
+        1UL,
+        "Host"));
+    roomPlayers.Add(Activator.CreateInstance(
+        playerInfoType,
+        123UL,
+        "Client"));
+    System.Collections.IList roomSavedSlots =
+        (System.Collections.IList)Activator.CreateInstance(
+            typeof(List<>).MakeGenericType(savedSlotInfoType))!;
+    object CreateRoomInfo(bool started) =>
+        Activator.CreateInstance(
+            roomInfoType,
+            "room-status-memory",
+            "Memory Room",
+            "Host",
+            2,
+            4,
+            true,
+            started,
+            true,
+            true,
+            0,
+            roomPlayers,
+            roomSavedSlots)!;
+    MethodInfo replaceRooms = roomCatalogType.GetMethod(
+        "Replace",
+        BindingFlags.Static | BindingFlags.Public)!;
+    MethodInfo tryGetDisplayId = roomCatalogType.GetMethod(
+        "TryGetDisplayId",
+        BindingFlags.Static | BindingFlags.Public)!;
+    MethodInfo tryGetDisplayName = roomCatalogType.GetMethod(
+        "TryGetDisplayName",
+        BindingFlags.Static | BindingFlags.Public)!;
+    string RoomLabel(bool started)
+    {
+        Array rooms = Array.CreateInstance(roomInfoType, 1);
+        rooms.SetValue(CreateRoomInfo(started), 0);
+        _ = replaceRooms.Invoke(null, new object[] { rooms });
+        object?[] displayArguments =
+        {
+            "room-status-memory",
+            0UL
+        };
+        if (!(bool)tryGetDisplayId.Invoke(null, displayArguments)!)
+        {
+            return string.Empty;
+        }
+        object?[] nameArguments =
+        {
+            displayArguments[1]!,
+            string.Empty
+        };
+        return (bool)tryGetDisplayName.Invoke(null, nameArguments)!
+            ? (string)nameArguments[1]!
+            : string.Empty;
+    }
+    string lobbyRoomLabel = RoomLabel(started: false);
+    string runningRoomLabel = RoomLabel(started: true);
+    roomCatalogType.GetMethod(
+        "Clear",
+        BindingFlags.Static | BindingFlags.Public)!.Invoke(null, null);
+    bool roomStatusLabels =
+        !lobbyRoomLabel.Contains("Rejoin", StringComparison.Ordinal) &&
+        runningRoomLabel.Contains("Rejoin", StringComparison.Ordinal);
     Type saveIdentityType = mod.GetType(
         "Sts2RelayOptimizer.RelaySaveIdentity",
         throwOnError: true)!;
@@ -596,6 +783,12 @@ try
         $"recovery-runtime-schema={recoveryRuntimeSchema}; " +
         $"save-identity-patched={saveIdentityPatched}; " +
         $"save-identity-schema={saveIdentitySchema}; " +
+        $"non-gameplay-classification={nonGameplayClassificationPatched}; " +
+        $"name-directory={nameDirectoryHealthy}; " +
+        $"join-title-restore={joinTitleRestored}; " +
+        $"room-reconnect-policy={roomReconnectPolicy}; " +
+        $"localization-font={localizationAndFont && englishTextIsClean}; " +
+        $"room-status-labels={roomStatusLabels}; " +
         $"combat-card-id-schema={combatCardIdSchema}; " +
         $"room-state-schema={roomStateSchema}; " +
         $"resume-message={resumeMessageSchema && resumeRoundTrip}");
@@ -614,6 +807,13 @@ try
         recoveryRuntimeSchema &&
         saveIdentityPatched &&
         saveIdentitySchema &&
+        nonGameplayClassificationPatched &&
+        nameDirectoryHealthy &&
+        joinTitleRestored &&
+        roomReconnectPolicy &&
+        localizationAndFont &&
+        englishTextIsClean &&
+        roomStatusLabels &&
         combatCardIdSchema &&
         roomStateSchema &&
         resumeMessageSchema &&

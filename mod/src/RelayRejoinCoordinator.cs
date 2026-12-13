@@ -102,7 +102,8 @@ internal static class RelayRejoinCoordinator
 
     public static void BeginHostResume(ulong peerId)
     {
-        if (RunManager.Instance.NetService is not NetHostGameService host ||
+        if (!RelayRejoinPolicy.Enabled ||
+            RunManager.Instance.NetService is not NetHostGameService host ||
             !host.IsConnected)
         {
             return;
@@ -699,7 +700,7 @@ internal static class RelayRejoinCoordinatorPatches
     {
         private static void Postfix()
         {
-            if (RelayConfig.ReconnectEnabled)
+            if (RelayRejoinPolicy.Enabled)
             {
                 RelayRejoinCoordinator.RetryOfflineReadySignals();
             }
@@ -711,7 +712,7 @@ internal static class RelayRejoinCoordinatorPatches
     {
         private static void Prefix(RunLobby __instance, ulong senderId)
         {
-            if (!RelayConfig.ReconnectEnabled)
+            if (!RelayRejoinPolicy.Enabled)
             {
                 return;
             }
@@ -720,7 +721,7 @@ internal static class RelayRejoinCoordinatorPatches
 
         private static void Postfix(ulong senderId)
         {
-            if (RelayConfig.ReconnectEnabled)
+            if (RelayRejoinPolicy.Enabled)
             {
                 RelayRejoinCoordinator.BeginHostResume(senderId);
             }

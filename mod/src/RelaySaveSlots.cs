@@ -184,7 +184,7 @@ internal static class RelaySaveSlots
                     player.NetId,
                     name,
                     player.Character.Id.Entry,
-                    player.NetId == localId));
+                    player.NetId == 1));
             }
             Record(save.StartTime, slots, localId);
         }
@@ -345,6 +345,31 @@ internal static class RelaySaveSlots
         }
     }
 
+    public static void RememberLocalPlayerIdentity(
+        long startTime,
+        ulong localPlayerId)
+    {
+        if (localPlayerId <= 1)
+        {
+            return;
+        }
+        try
+        {
+            lock (Sync)
+            {
+                SaveLedger ledger = LoadLedgerUnsafe();
+                ledger.LocalPlayerIds[startTime.ToString(
+                    CultureInfo.InvariantCulture)] = localPlayerId.ToString(
+                    CultureInfo.InvariantCulture);
+                SaveLedgerUnsafe(ledger);
+            }
+        }
+        catch (Exception error)
+        {
+            RelayLog.Warn($"记录多人存档本机身份失败：{error.Message}");
+        }
+    }
+
     public static bool IsLocalHistoryCanonicalized(long startTime)
     {
         try
@@ -413,7 +438,7 @@ internal static class RelaySaveSlots
         catch
         {
         }
-        return "未知玩家";
+        return RelayText.Get("default.unknown");
     }
 
     private static SerializableRun RemapPlayerId(SerializableRun run, ulong oldId, ulong newId)

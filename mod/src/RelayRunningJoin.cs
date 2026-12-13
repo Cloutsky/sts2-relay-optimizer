@@ -66,7 +66,10 @@ internal static class RelayRunningJoin
                 result.rejoinResponse is not { } response)
             {
                 throw new InvalidOperationException(
-                    $"房主没有返回运行中快照，当前状态为：{result.sessionState}。请确认房主仍停留在对局内，并同步更新服务器。");
+                    RelayText.Get(
+                        "rejoin.no_snapshot",
+                        result.sessionState?.ToString() ??
+                        RelayText.Get("default.unknown")));
             }
             RelayLog.Info(
                 $"收到运行中恢复快照：玩家 {joinFlow.NetService.NetId}。");
@@ -115,8 +118,10 @@ internal static class RelayRunningJoin
             {
             }
             RelayUi.ShowMessage(
-                "恢复联机对局失败",
-                $"无法从房主恢复当前对局。请确认房主仍在对局内、双方模组版本一致，并稍后重试。\n\n{error.Message}");
+                RelayText.Get("rejoin.failed.title"),
+                RelayText.Get(
+                    "rejoin.failed.body",
+                    RelayText.ExceptionDetail(error)));
         }
         finally
         {
@@ -151,7 +156,8 @@ internal static class RelayRunningJoin
         object stack = AccessTools.Field(
                 typeof(NJoinFriendScreen),
                 "_stack")?.GetValue(screen) ??
-            throw new InvalidOperationException("无法访问联机菜单栈。");
+            throw new InvalidOperationException(RelayText.Get(
+                "rejoin.menu_stack"));
         if (result.sessionState == RunSessionState.InLobby)
         {
             if (result.isCustom)
@@ -236,14 +242,16 @@ internal static class RelayRunningJoin
         throw new ArgumentOutOfRangeException(
             nameof(result.gameMode),
             result.gameMode,
-            "不支持的联机游戏模式。");
+            RelayText.Get("rejoin.unsupported_mode"));
     }
 
     private static T GetSubmenu<T>(object stack) where T : Node =>
         (T)(AccessTools.Method(stack.GetType(), "GetSubmenuType")
             ?.MakeGenericMethod(typeof(T))
             .Invoke(stack, Array.Empty<object>()) ??
-            throw new InvalidOperationException($"无法创建联机界面 {typeof(T).Name}。"));
+            throw new InvalidOperationException(RelayText.Get(
+                "rejoin.screen_create_failed",
+                typeof(T).Name)));
 
     private static void PushSubmenu(object stack, Node node)
     {
@@ -285,14 +293,17 @@ internal static class RelayRunningJoin
     {
         if (RunManager.Instance.IsInProgress)
         {
-            throw new InvalidOperationException("本地已经有一局正在进行。");
+            throw new InvalidOperationException(RelayText.Get(
+                "rejoin.local_run_active"));
         }
 
         SerializableRun save = response.serializableRun;
         if (save.Players.All(player => player.NetId != netService.NetId))
         {
             throw new InvalidOperationException(
-                $"房主状态中没有本地玩家槽位 {netService.NetId}。");
+                RelayText.Get(
+                    "rejoin.missing_player",
+                    netService.NetId));
         }
 
         RunState runState = RunState.FromSerializable(save);
@@ -322,7 +333,8 @@ internal static class RelayRunningJoin
                 RunManager.Instance.ChecksumTracker.IsEnabled;
             RunManager.Instance.ChecksumTracker.IsEnabled = false;
             NGame game = NGame.Instance ??
-                throw new InvalidOperationException("游戏主节点尚未初始化。");
+                throw new InvalidOperationException(RelayText.Get(
+                    "rejoin.game_not_initialized"));
             game.RemoteCursorContainer.Initialize(
                 lobby.InputSynchronizer,
                 activePlayerIds);
@@ -416,8 +428,9 @@ internal static class RelayRunningJoinPatches
             ref Task __result)
         {
             bool relayRejoin =
+                RelayRejoinPolicy.Enabled &&
                 connInitializer is RelayClientInitializer { IsRejoin: true };
-            bool steamJoin = RelayConfig.ReconnectEnabled &&
+            bool steamJoin = RelayRejoinPolicy.Enabled &&
                 connInitializer is SteamClientConnectionInitializer;
             if (!relayRejoin && !steamJoin)
             {
@@ -436,7 +449,7 @@ internal static class RelayRunningJoinPatches
     {
         private static void Postfix(ref ClientRejoinResponseMessage __result)
         {
-            if (!RelayConfig.ReconnectEnabled)
+            if (!RelayRejoinPolicy.Enabled)
             {
                 return;
             }

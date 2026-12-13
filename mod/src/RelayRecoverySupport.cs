@@ -24,32 +24,32 @@ internal static class RelayRecoverySupportEvaluator
         RunManager runManager = RunManager.Instance;
         if (runManager.NetService.IsGameLoading)
         {
-            return Blocked("对局正在加载。");
+            return Blocked(RelayText.Get("recovery.loading"));
         }
         NOverlayStack? overlays = NOverlayStack.Instance;
         bool rewardScreen = overlays?.Peek() is NRewardsScreen;
         if (overlays?.ScreenCount > 0 && !rewardScreen)
         {
-            return Blocked("当前存在奖励、选牌或选项界面。");
+            return Blocked(RelayText.Get("recovery.overlay"));
         }
         if (NCapstoneContainer.Instance?.CurrentCapstoneScreen != null)
         {
-            return Blocked("当前存在全屏状态界面。");
+            return Blocked(RelayText.Get("recovery.capstone"));
         }
         if (runManager.ActionExecutor.IsRunning ||
             !runManager.ActionQueueSet.IsEmpty)
         {
-            return Blocked("游戏动作队列尚未稳定，请稍后重试。");
+            return Blocked(RelayText.Get("recovery.actions_pending"));
         }
         if (HasPendingActionSynchronizationState(runManager))
         {
-            return Blocked("仍有待处理动作或玩家选择，请稍后重试。");
+            return Blocked(RelayText.Get("recovery.sync_pending"));
         }
 
         RunState? state = runManager.DebugOnlyGetState();
         if (state == null)
         {
-            return Blocked("当前没有进行中的对局。");
+            return Blocked(RelayText.Get("recovery.no_run"));
         }
 
         if (state.CurrentRoom is CombatRoom)
@@ -61,17 +61,17 @@ internal static class RelayRecoverySupportEvaluator
             }
             if (!combat.IsInProgress)
             {
-                return Blocked("战斗正在结束或切换阶段。");
+                return Blocked(RelayText.Get("recovery.combat_ending"));
             }
             if (combat.IsStarting ||
                 combat.EndingPlayerTurnPhaseOne ||
                 combat.EndingPlayerTurnPhaseTwo)
             {
-                return Blocked("回合正在结算，请稍后重试。");
+                return Blocked(RelayText.Get("recovery.turn_resolving"));
             }
             if (NCombatRoom.Instance == null)
             {
-                return Blocked("战斗场景尚未准备完成。");
+                return Blocked(RelayText.Get("recovery.combat_scene"));
             }
             return new RelayRecoverySupport(true, string.Empty);
         }
@@ -82,12 +82,12 @@ internal static class RelayRecoverySupportEvaluator
                 !GodotObject.IsInstanceValid(NMapScreen.Instance) ||
                 !NMapScreen.Instance.Visible)
             {
-                return Blocked("地图界面尚未准备完成。");
+                return Blocked(RelayText.Get("recovery.map_scene"));
             }
             if (RelayMapVoteResync.HasActiveDrawing(
                     state.Players.Select(player => player.NetId)))
             {
-                return Blocked("玩家正在地图上绘制，请等待绘制结束后重试。");
+                return Blocked(RelayText.Get("recovery.drawing"));
             }
             return new RelayRecoverySupport(true, string.Empty);
         }
@@ -102,7 +102,10 @@ internal static class RelayRecoverySupportEvaluator
         }
 
         return Blocked(
-            $"当前房间 {state.CurrentRoom?.RoomType.ToString() ?? "未知"} 尚未提供完整状态恢复。请在战斗、地图、商店、休整点、宝箱或事件初始页重试。");
+            RelayText.Get(
+                "recovery.unsupported_room",
+                state.CurrentRoom?.RoomType.ToString() ??
+                RelayText.Get("default.unknown")));
     }
 
     private static RelayRecoverySupport Blocked(string reason) =>

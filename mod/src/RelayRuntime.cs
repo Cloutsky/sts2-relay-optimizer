@@ -5,6 +5,7 @@ using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Threading.Channels;
 using Godot;
 using HarmonyLib;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
@@ -18,6 +19,81 @@ using MegaCrit.Sts2.Core.Platform;
 using MegaCrit.Sts2.Core.Runs;
 
 namespace Sts2RelayOptimizer;
+
+internal static class RelayRejoinPolicy
+{
+    private static readonly object Sync = new();
+    private static int _roomEnabled = 1;
+    private static string _roomReason = string.Empty;
+
+    public static bool Enabled =>
+        RelayConfig.ReconnectEnabled &&
+        Volatile.Read(ref _roomEnabled) == 1;
+
+    public static string DisabledReason
+    {
+        get
+        {
+            if (!RelayConfig.ReconnectEnabled)
+            {
+                return "本机未启用断线重连";
+            }
+            lock (Sync)
+            {
+                return _roomReason;
+            }
+        }
+    }
+
+    public static void Set(bool enabled, string? reason = null)
+    {
+        lock (Sync)
+        {
+            bool previous = _roomEnabled != 0;
+            Volatile.Write(ref _roomEnabled, enabled ? 1 : 0);
+            _roomReason = enabled
+                ? string.Empty
+                : string.IsNullOrWhiteSpace(reason)
+                    ? "房间内存在未启用断线重连的玩家"
+                    : reason;
+            if (previous != enabled)
+            {
+                RelayLog.Info(
+                    enabled
+                        ? "房间级断线重连已启用。"
+                        : $"房间级断线重连已关闭：{_roomReason}");
+            }
+        }
+    }
+
+    public static void Reset()
+    {
+        Set(true);
+    }
+
+    public static void ApplyState(JsonElement element)
+    {
+        bool enabled = RelayApi.ReadBool(element, "enabled");
+        List<string> disabledBy = new();
+        if (element.TryGetProperty("disabledBy", out JsonElement names) &&
+            names.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement name in names.EnumerateArray())
+            {
+                if (name.ValueKind == JsonValueKind.String &&
+                    !string.IsNullOrWhiteSpace(name.GetString()))
+                {
+                    disabledBy.Add(name.GetString()!);
+                }
+            }
+        }
+        Set(
+            enabled,
+            disabledBy.Count == 0
+                ? "房间内存在未启用断线重连的玩家"
+                : $"未启用：{string.Join("、", disabledBy)}");
+    }
+}
 
 internal static class RelayNetworkPause
 {
@@ -220,11 +296,12 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
         {
             ["action"] = "create_room",
             ["protocol"] = RelayBuildInfo.ProtocolVersion,
-            ["roomName"] = $"{_nickname}的房间",
+            ["roomName"] = RelayText.Get("room.name", _nickname),
             ["nickname"] = _nickname,
             ["netId"] = "1",
             ["maxPlayers"] = Math.Clamp(maxPlayers, 2, 8),
             ["modVersion"] = RelayBuildInfo.ModVersion,
+            ["reconnectEnabled"] = RelayConfig.ReconnectEnabled,
             ["savedSlots"] = new JsonArray(savedSlots.Select(slot =>
                 (JsonNode)new JsonObject
                 {
@@ -250,6 +327,8 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
         _control = control;
         _roomId = RelayApi.ReadString(response, "roomId");
         _hostToken = RelayApi.ReadString(response, "hostToken");
+        RelayRejoinPolicy.Set(
+            RelayApi.ReadBool(response, "reconnectEnabled"));
         string controlToken = RelayApi.ReadString(response, "controlToken");
         if (string.IsNullOrWhiteSpace(_roomId) ||
             string.IsNullOrWhiteSpace(_hostToken) ||
@@ -287,6 +366,7 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
         RelayNameDirectory.Register(1, _nickname);
         _sessionBegun = true;
         _control.EventReceived += HandleControlEvent;
+        _control.ResumeRejected += HandleResumeRejected;
         _stateTask = Task.Run(() => StartedStateLoopAsync(_cts.Token));
     }
 
@@ -307,6 +387,10 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
         else if (eventName == "room_closed")
         {
             RelayNetworkPause.Reset();
+        }
+        else if (eventName == "reconnect_state")
+        {
+            RelayRejoinPolicy.ApplyState(element);
         }
     }
 
@@ -372,6 +456,25 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
         }
     }
 
+    private void HandleResumeRejected(string message)
+    {
+        RelayLog.Warn($"房主控制会话无法恢复：{message}");
+        RelayNetworkPause.Reset();
+        try
+        {
+            Callable.From(() =>
+            {
+                if (_netService.IsConnected)
+                {
+                    _netService.Disconnect(NetError.HostAbandoned, now: true);
+                }
+            }).CallDeferred();
+        }
+        catch
+        {
+        }
+    }
+
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
@@ -397,6 +500,7 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
         if (_control != null)
         {
             _control.EventReceived -= HandleControlEvent;
+            _control.ResumeRejected -= HandleResumeRejected;
         }
         if (_data != null)
         {
@@ -415,6 +519,7 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
             RelayNameDirectory.EndSession();
         }
         RelayNetworkPause.Reset();
+        RelayRejoinPolicy.Reset();
         _cts.Dispose();
         if (ReferenceEquals(_active, this))
         {
@@ -483,6 +588,18 @@ internal sealed class RelayClientInitializer : IClientConnectionInitializer
             {
                 await runtime.DisposeAsync();
             }
+            if (!string.IsNullOrWhiteSpace(_rejoinToken) &&
+                error.Code is
+                    "room_closed" or
+                    "rejoin_denied" or
+                    "reconnect_disabled" or
+                    "version_mismatch")
+            {
+                RelayRejoinStore.Forget(
+                    RelayConfig.ServerHost,
+                    RelayConfig.ServerPort,
+                    _room.RoomId);
+            }
             RelayLog.Warn($"服务器拒绝恢复房间：{error.Message}");
             return new NetErrorInfo(NetError.TryAgainLater, selfInitiated: false);
         }
@@ -507,6 +624,7 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
     private RelayControlConnection? _control;
     private RelayDataSocket? _data;
     private string _clientToken = string.Empty;
+    private bool _sessionBegun;
     private int _disposed;
 
     private RelayClientRuntime(
@@ -521,6 +639,20 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
 
     internal RelayDataSocket Data =>
         _data ?? throw new InvalidOperationException("WebSocket 数据连接尚未建立。");
+
+    internal async Task LeaveAsync()
+    {
+        if (_control != null && !string.IsNullOrWhiteSpace(_clientToken))
+        {
+            await _control.TrySendAsync(new JsonObject
+            {
+                ["action"] = "leave_room",
+                ["clientToken"] = _clientToken,
+                ["revokeRejoin"] = true
+            });
+        }
+        RelayRejoinStore.Forget(_serverHost, _serverPort, _roomId);
+    }
 
     public static async Task<RelayClientRuntime> StartAsync(
         RelayRoomInfo room,
@@ -565,6 +697,7 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
             ["nickname"] = nickname,
             ["netId"] = netId.ToString(),
             ["modVersion"] = RelayBuildInfo.ModVersion,
+            ["reconnectEnabled"] = RelayConfig.ReconnectEnabled,
             ["rejoinToken"] = rejoinToken ?? string.Empty
         };
         (RelayControlConnection control, JsonElement response) =
@@ -582,10 +715,19 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
         _control = control;
         _clientToken = RelayApi.ReadString(response, "clientToken");
         string newRejoinToken = RelayApi.ReadString(response, "rejoinToken");
+        string controlToken = RelayApi.ReadString(response, "controlToken");
+        RelayRejoinPolicy.Set(
+            RelayApi.ReadBool(response, "reconnectEnabled"));
+        if (string.IsNullOrWhiteSpace(_clientToken) ||
+            string.IsNullOrWhiteSpace(controlToken))
+        {
+            throw new InvalidDataException("服务器返回的玩家凭据无效。");
+        }
         int rejoinReservationSeconds = RelayApi.ReadInt(
             response,
             "rejoinReservationSeconds",
             900);
+        ApplyRoster(response);
         RelayRejoinStore.Remember(
             _serverHost,
             _serverPort,
@@ -595,17 +737,24 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
             newRejoinToken,
             rejoinReservationSeconds);
         _control.EventReceived += HandleControlEvent;
+        _control.ResumeRejected += HandleResumeRejected;
+        RelayNameDirectory.BeginSession(netId, nickname);
+        _sessionBegun = true;
         _data = new RelayDataSocket(
             _serverHost,
             _serverPort,
             "/ws/data",
-            RelayApi.ReadString(response, "controlToken"));
+            controlToken);
     }
 
     private void HandleControlEvent(JsonElement element)
     {
         string eventName = RelayApi.ReadString(element, "event");
-        if (eventName == "network_state")
+        if (eventName == "roster")
+        {
+            ApplyRoster(element);
+        }
+        else if (eventName == "network_state")
         {
             RelayNetworkPause.Set(
                 RelayApi.ReadBool(element, "paused"),
@@ -614,8 +763,43 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
         }
         else if (eventName == "room_closed")
         {
+            RelayRejoinStore.Forget(_serverHost, _serverPort, _roomId);
             RelayNetworkPause.Reset();
         }
+        else if (eventName == "reconnect_state")
+        {
+            RelayRejoinPolicy.ApplyState(element);
+        }
+    }
+
+    private void HandleResumeRejected(string message)
+    {
+        RelayLog.Warn($"玩家控制会话无法恢复：{message}");
+        RelayRejoinStore.Forget(_serverHost, _serverPort, _roomId);
+        RelayNetworkPause.Reset();
+        _data?.Close("control_resume_rejected");
+    }
+
+    private static void ApplyRoster(JsonElement element)
+    {
+        if (!element.TryGetProperty("players", out JsonElement players) ||
+            players.ValueKind != JsonValueKind.Array)
+        {
+            return;
+        }
+        List<RelayPlayerInfo> roster = new();
+        foreach (JsonElement player in players.EnumerateArray())
+        {
+            if (ulong.TryParse(
+                    RelayApi.ReadString(player, "netId"),
+                    out ulong netId))
+            {
+                roster.Add(new RelayPlayerInfo(
+                    netId,
+                    RelayApi.ReadString(player, "name")));
+            }
+        }
+        RelayRoomCatalog.ApplyRoster(roster);
     }
 
     public async ValueTask DisposeAsync()
@@ -628,6 +812,7 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
         if (_control != null)
         {
             _control.EventReceived -= HandleControlEvent;
+            _control.ResumeRejected -= HandleResumeRejected;
         }
         if (_data != null)
         {
@@ -637,7 +822,13 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
         {
             await _control.DisposeAsync();
         }
+        if (_sessionBegun)
+        {
+            RelayNameDirectory.EndSession();
+            _sessionBegun = false;
+        }
         RelayNetworkPause.Reset();
+        RelayRejoinPolicy.Reset();
         _cts.Dispose();
     }
 }
@@ -669,30 +860,16 @@ internal sealed class WebSocketNetClient : NetClient
         _runtime.Data.MessageReceived += OnMessage;
         _runtime.Data.Closed += OnClosed;
         await _runtime.Data.ConnectAsync(cancellationToken);
-        RelayLog.Info("WebSocket 游戏数据通道已连接。");
+        _connected = true;
+        RelayLog.Info("WebSocket 游戏数据通道已连接，开始大厅握手。");
+        _handler.OnConnectedToHost();
     }
 
     private void OnMessage(RelayInboundMessage message)
     {
         if (message.Kind == RelayInboundKind.Ready)
         {
-            try
-            {
-                Callable.From(() =>
-                {
-                    if (_connected)
-                    {
-                        return;
-                    }
-                    _connected = true;
-                    RelayLog.Info("WebSocket 游戏数据通道已就绪，开始大厅握手。");
-                    _handler.OnConnectedToHost();
-                }).CallDeferred();
-            }
-            catch
-            {
-                _inbound.Enqueue(message);
-            }
+            RelayLog.Info("WebSocket 游戏数据通道已就绪。");
             return;
         }
         _inbound.Enqueue(message);
@@ -700,6 +877,10 @@ internal sealed class WebSocketNetClient : NetClient
 
     private void OnClosed(Exception? error)
     {
+        if (error != null)
+        {
+            RelayLog.Warn($"WebSocket 游戏数据通道异常关闭：{error.Message}");
+        }
         _inbound.Enqueue(new RelayInboundMessage(
             RelayInboundKind.Closed,
             0,
@@ -723,13 +904,10 @@ internal sealed class WebSocketNetClient : NetClient
                         message.Channel);
                     break;
                 case RelayInboundKind.Closed:
-                    if (_connected)
-                    {
-                        _connected = false;
-                        _handler.OnDisconnectedFromHost(
-                            HostNetId,
-                            new NetErrorInfo(NetError.Timeout, selfInitiated: false));
-                    }
+                    _connected = false;
+                    _handler.OnDisconnectedFromHost(
+                        HostNetId,
+                        new NetErrorInfo(NetError.Timeout, selfInitiated: false));
                     break;
             }
         }
@@ -752,8 +930,20 @@ internal sealed class WebSocketNetClient : NetClient
     public override void DisconnectFromHost(NetError reason, bool now)
     {
         _connected = false;
+        if (IsIntentionalDisconnect(reason))
+        {
+            _ = _runtime.LeaveAsync();
+        }
         _runtime.Data.Close(reason.ToString());
     }
+
+    private static bool IsIntentionalDisconnect(NetError reason) =>
+        reason is
+            NetError.Quit or
+            NetError.QuitGameOver or
+            NetError.HostAbandoned or
+            NetError.Kicked or
+            NetError.CancelledJoin;
 }
 
 internal sealed class WebSocketNetHost : NetHost
@@ -906,14 +1096,25 @@ internal sealed class WebSocketNetHost : NetHost
 
 internal sealed class RelayDataSocket : IAsyncDisposable
 {
+    private const int MaxDataMessageBytes = 64 * 1024 * 1024;
+    private const int MaxQueuedMessages = 4096;
     private readonly string _host;
     private readonly int _port;
     private readonly string _path;
     private readonly string _token;
     private readonly ClientWebSocket _socket = new();
-    private readonly SemaphoreSlim _sendLock = new(1, 1);
+    private readonly Channel<RelayOutboundMessage> _sendQueue =
+        Channel.CreateBounded<RelayOutboundMessage>(new BoundedChannelOptions(
+            MaxQueuedMessages)
+        {
+            SingleReader = true,
+            SingleWriter = false,
+            AllowSynchronousContinuations = false,
+            FullMode = BoundedChannelFullMode.DropWrite
+        });
     private readonly CancellationTokenSource _cts = new();
     private Task? _receiveTask;
+    private Task? _sendTask;
     private int _closed;
 
     public RelayDataSocket(
@@ -943,58 +1144,73 @@ internal sealed class RelayDataSocket : IAsyncDisposable
         }.Uri;
         await _socket.ConnectAsync(uri, cancellationToken);
         _receiveTask = Task.Run(() => ReceiveLoopAsync(_cts.Token));
+        _sendTask = Task.Run(() => SendLoopAsync(_cts.Token));
     }
 
-    public async Task<bool> TrySendBinaryAsync(byte[] bytes)
-    {
-        if (_socket.State != WebSocketState.Open)
-        {
-            return false;
-        }
-        await _sendLock.WaitAsync();
-        try
-        {
-            await _socket.SendAsync(
-                bytes.AsMemory(),
-                WebSocketMessageType.Binary,
-                endOfMessage: true,
-                _cts.Token);
-            return true;
-        }
-        catch
-        {
-            return false;
-        }
-        finally
-        {
-            _sendLock.Release();
-        }
-    }
+    public Task<bool> TrySendBinaryAsync(byte[] bytes) =>
+        EnqueueSend(bytes, WebSocketMessageType.Binary);
 
-    public async Task<bool> TrySendJsonAsync(JsonNode node)
+    public Task<bool> TrySendJsonAsync(JsonNode node)
     {
-        if (_socket.State != WebSocketState.Open)
-        {
-            return false;
-        }
         byte[] bytes = Encoding.UTF8.GetBytes(node.ToJsonString());
-        await _sendLock.WaitAsync();
+        return EnqueueSend(bytes, WebSocketMessageType.Text);
+    }
+
+    private Task<bool> EnqueueSend(byte[] bytes, WebSocketMessageType type)
+    {
+        if (_socket.State != WebSocketState.Open ||
+            Volatile.Read(ref _closed) != 0)
+        {
+            return Task.FromResult(false);
+        }
+        TaskCompletionSource<bool> completion = new(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!_sendQueue.Writer.TryWrite(new RelayOutboundMessage(
+                bytes,
+                type,
+                completion)))
+        {
+            _socket.Abort();
+            _cts.Cancel();
+            return Task.FromResult(false);
+        }
+        return completion.Task;
+    }
+
+    private async Task SendLoopAsync(CancellationToken cancellationToken)
+    {
         try
         {
-            await _socket.SendAsync(
-                bytes.AsMemory(),
-                WebSocketMessageType.Text,
-                endOfMessage: true,
-                _cts.Token);
-            return true;
+            await foreach (RelayOutboundMessage message in
+                           _sendQueue.Reader.ReadAllAsync(cancellationToken))
+            {
+                try
+                {
+                    await _socket.SendAsync(
+                        message.Bytes.AsMemory(),
+                        message.Type,
+                        endOfMessage: true,
+                        cancellationToken);
+                    message.Completion.TrySetResult(true);
+                }
+                catch
+                {
+                    message.Completion.TrySetResult(false);
+                    _cts.Cancel();
+                    break;
+                }
+            }
         }
-        catch
+        catch (OperationCanceledException)
         {
-            return false;
         }
         finally
         {
-            _sendLock.Release();
+            _sendQueue.Writer.TryComplete();
+            while (_sendQueue.Reader.TryRead(out RelayOutboundMessage pending))
+            {
+                pending.Completion.TrySetResult(false);
+            }
         }
     }
 
@@ -1009,14 +1225,17 @@ internal sealed class RelayDataSocket : IAsyncDisposable
         {
             if (_socket.State == WebSocketState.Open)
             {
+                using CancellationTokenSource closeTimeout =
+                    new(TimeSpan.FromSeconds(2));
                 _socket.CloseOutputAsync(
                     WebSocketCloseStatus.NormalClosure,
                     reason,
-                    CancellationToken.None).GetAwaiter().GetResult();
+                    closeTimeout.Token).GetAwaiter().GetResult();
             }
         }
         catch
         {
+            _socket.Abort();
         }
     }
 
@@ -1028,7 +1247,10 @@ internal sealed class RelayDataSocket : IAsyncDisposable
             while (!cancellationToken.IsCancellationRequested)
             {
                 (WebSocketMessageType type, byte[] payload) =
-                    await ReceiveMessageAsync(_socket, cancellationToken);
+                    await ReceiveMessageAsync(
+                        _socket,
+                        MaxDataMessageBytes,
+                        cancellationToken);
                 if (type == WebSocketMessageType.Close)
                 {
                     break;
@@ -1157,7 +1379,10 @@ internal sealed class RelayDataSocket : IAsyncDisposable
     }
 
     private static async Task<(WebSocketMessageType Type, byte[] Payload)>
-        ReceiveMessageAsync(WebSocket socket, CancellationToken cancellationToken)
+        ReceiveMessageAsync(
+            WebSocket socket,
+            int maxBytes,
+            CancellationToken cancellationToken)
     {
         byte[] buffer = new byte[16 * 1024];
         using MemoryStream message = new();
@@ -1171,6 +1396,11 @@ internal sealed class RelayDataSocket : IAsyncDisposable
                 return (WebSocketMessageType.Close, Array.Empty<byte>());
             }
             message.Write(buffer, 0, result.Count);
+            if (message.Length > maxBytes)
+            {
+                throw new InvalidDataException(
+                    $"WebSocket message exceeded {maxBytes} bytes.");
+            }
             if (!result.EndOfMessage)
             {
                 continue;
@@ -1188,10 +1418,18 @@ internal sealed class RelayDataSocket : IAsyncDisposable
         {
             await RelayRuntimeHelpers.BestEffortAsync(_receiveTask);
         }
-        _sendLock.Dispose();
+        if (_sendTask != null)
+        {
+            await RelayRuntimeHelpers.BestEffortAsync(_sendTask);
+        }
         _socket.Dispose();
         _cts.Dispose();
     }
+
+    private readonly record struct RelayOutboundMessage(
+        byte[] Bytes,
+        WebSocketMessageType Type,
+        TaskCompletionSource<bool> Completion);
 }
 
 internal enum RelayInboundKind

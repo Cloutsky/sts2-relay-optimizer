@@ -181,6 +181,10 @@ function Update-WorkshopWorkspace {
 
     $workshop = Get-Content -LiteralPath $WorkshopJson -Raw | ConvertFrom-Json
     $description = [string]$workshop.description
+    $testingNotice = '[h1]本mod还在测试阶段，欢迎提交反馈[/h1]'
+    if ($description -notmatch [regex]::Escape($testingNotice)) {
+        $description = $testingNotice + $newLine + $description
+    }
     $description = [regex]::Replace(
         $description,
         '(\[b\]版本：)[^\[]+(\[/b\])',

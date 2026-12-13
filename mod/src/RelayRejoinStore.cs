@@ -157,6 +157,27 @@ internal static class RelayRejoinStore
         }
     }
 
+    public static void PruneMissingRooms(
+        string host,
+        int port,
+        IEnumerable<string> activeRoomIds)
+    {
+        HashSet<string> active = activeRoomIds.ToHashSet(StringComparer.Ordinal);
+        lock (Sync)
+        {
+            Ledger ledger = LoadUnsafe();
+            string key = ServerKey(host, port);
+            if (!ledger.Servers.TryGetValue(key, out List<Ticket>? tickets))
+            {
+                return;
+            }
+            if (tickets.RemoveAll(ticket => !active.Contains(ticket.RoomId)) > 0)
+            {
+                SaveUnsafe(ledger);
+            }
+        }
+    }
+
     private static string ServerKey(string host, int port) =>
         $"{host.Trim().ToLowerInvariant()}:{port}";
 

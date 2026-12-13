@@ -134,7 +134,7 @@ internal static class RelayConfig
             {
             }
 
-            return "玩家";
+            return RelayText.Get("default.player");
         }
     }
 
@@ -238,7 +238,7 @@ internal static class RelayConfig
         catch
         {
         }
-        return "玩家";
+        return RelayText.Get("default.player");
     }
 
     public static string SanitizeNickname(string? value)
@@ -274,7 +274,7 @@ internal static class RelayConfig
             .Replace('　', ' ');
         if (string.IsNullOrWhiteSpace(value))
         {
-            error = "服务器地址为空。";
+            error = RelayText.Get("config.host_empty");
             return false;
         }
 
@@ -294,7 +294,7 @@ internal static class RelayConfig
             int closing = value.IndexOf(']');
             if (closing <= 1)
             {
-                error = "IPv6 地址格式不正确。";
+                error = RelayText.Get("config.ipv6_invalid");
                 return false;
             }
             host = value[1..closing].Trim();
@@ -303,7 +303,7 @@ internal static class RelayConfig
                 if (value[closing + 1] != ':' ||
                     !int.TryParse(value[(closing + 2)..], out port))
                 {
-                    error = "IPv6 端口格式不正确。";
+                    error = RelayText.Get("config.ipv6_port_invalid");
                     return false;
                 }
             }
@@ -323,7 +323,7 @@ internal static class RelayConfig
                 }
                 else
                 {
-                    error = "服务器端口不是有效数字。";
+                    error = RelayText.Get("config.port_invalid");
                     return false;
                 }
             }
@@ -343,12 +343,12 @@ internal static class RelayConfig
             host.Contains('\\') ||
             Uri.CheckHostName(host) == UriHostNameType.Unknown && !IPAddress.TryParse(host, out _))
         {
-            error = "请填写有效的服务器 IP 或域名。";
+            error = RelayText.Get("config.host_invalid");
             return false;
         }
         if (port is < 1 or > 65535)
         {
-            error = "服务器端口必须在 1-65535 之间。";
+            error = RelayText.Get("config.port_range");
             return false;
         }
         return true;
