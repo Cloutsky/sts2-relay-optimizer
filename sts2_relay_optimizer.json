@@ -2,7 +2,7 @@
   "id": "sts2_relay_optimizer",
   "name": "杀戮尖塔2联机优化",
   "author": "Cloutsky",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "description": "Server-routed multiplayer rooms with reconnect grace and native network-wait UI.\n通过自建服务器优化多人联机体验，支持断线宽限、重连与局内状态恢复。",
   "has_dll": true,
   "has_pck": false,

@@ -640,6 +640,8 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
     internal RelayDataSocket Data =>
         _data ?? throw new InvalidOperationException("WebSocket 数据连接尚未建立。");
 
+    internal string RoomId => _roomId;
+
     internal async Task LeaveAsync()
     {
         if (_control != null && !string.IsNullOrWhiteSpace(_clientToken))
@@ -853,7 +855,10 @@ internal sealed class WebSocketNetClient : NetClient
     public override bool IsConnected => _connected;
     public override ulong NetId => _netId;
     public override ulong HostNetId => 1;
-    public override string GetRawLobbyIdentifier() => "websocket";
+    // The game passes this value to Steam as steam_player_group. Host and
+    // clients must report the same room identifier so friends are grouped
+    // together in Steam's "playing with" status.
+    public override string GetRawLobbyIdentifier() => _runtime.RoomId;
 
     public async Task ConnectAsync(CancellationToken cancellationToken)
     {

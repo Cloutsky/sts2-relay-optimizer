@@ -514,6 +514,49 @@ try
         resumeMessageType.GetField("combatCardFingerprint") != null &&
         resumeMessageType.GetField("room") != null &&
         readyMessageType.GetField("roomStateFingerprint") != null;
+    Type relayClientRuntimeType = mod.GetType(
+        "Sts2RelayOptimizer.RelayClientRuntime",
+        throwOnError: true)!;
+    Type webSocketNetClientType = mod.GetType(
+        "Sts2RelayOptimizer.WebSocketNetClient",
+        throwOnError: true)!;
+    Type webSocketNetHostType = mod.GetType(
+        "Sts2RelayOptimizer.WebSocketNetHost",
+        throwOnError: true)!;
+    const string PresenceGroupProbe = "rich-presence-room-probe";
+    object presenceRuntime = RuntimeHelpers.GetUninitializedObject(
+        relayClientRuntimeType);
+    relayClientRuntimeType.GetField(
+        "_roomId",
+        BindingFlags.Instance | BindingFlags.NonPublic)!
+        .SetValue(presenceRuntime, PresenceGroupProbe);
+    object presenceClient = RuntimeHelpers.GetUninitializedObject(
+        webSocketNetClientType);
+    webSocketNetClientType.GetField(
+        "_runtime",
+        BindingFlags.Instance | BindingFlags.NonPublic)!
+        .SetValue(presenceClient, presenceRuntime);
+    object presenceHost = RuntimeHelpers.GetUninitializedObject(
+        webSocketNetHostType);
+    webSocketNetHostType.GetField(
+        "_roomId",
+        BindingFlags.Instance | BindingFlags.NonPublic)!
+        .SetValue(presenceHost, PresenceGroupProbe);
+    string clientPresenceGroup = (string)webSocketNetClientType.GetMethod(
+        "GetRawLobbyIdentifier",
+        BindingFlags.Instance | BindingFlags.Public)!
+        .Invoke(presenceClient, null)!;
+    string hostPresenceGroup = (string)webSocketNetHostType.GetMethod(
+        "GetRawLobbyIdentifier",
+        BindingFlags.Instance | BindingFlags.Public)!
+        .Invoke(presenceHost, null)!;
+    bool richPresenceGrouping =
+        clientPresenceGroup == PresenceGroupProbe &&
+        hostPresenceGroup == PresenceGroupProbe &&
+        string.Equals(
+            clientPresenceGroup,
+            hostPresenceGroup,
+            StringComparison.Ordinal);
     bool roomStateSchema =
         roomStateType.GetField("fingerprint") != null &&
         roomStateType.GetField("eventPlayers") != null &&
@@ -789,6 +832,7 @@ try
         $"room-reconnect-policy={roomReconnectPolicy}; " +
         $"localization-font={localizationAndFont && englishTextIsClean}; " +
         $"room-status-labels={roomStatusLabels}; " +
+        $"rich-presence-grouping={richPresenceGrouping}; " +
         $"combat-card-id-schema={combatCardIdSchema}; " +
         $"room-state-schema={roomStateSchema}; " +
         $"resume-message={resumeMessageSchema && resumeRoundTrip}");
@@ -814,6 +858,7 @@ try
         localizationAndFont &&
         englishTextIsClean &&
         roomStatusLabels &&
+        richPresenceGrouping &&
         combatCardIdSchema &&
         roomStateSchema &&
         resumeMessageSchema &&
