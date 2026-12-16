@@ -207,7 +207,9 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
     private string _hostToken = string.Empty;
     private Task? _stateTask;
     private int _disposed;
+    private int _lobbyClosed;
     private bool _sessionBegun;
+    private readonly SemaphoreSlim _stateSignal = new(0, int.MaxValue);
     private static RelayHostRuntime? _active;
     private static readonly SemaphoreSlim LifecycleLock = new(1, 1);
 
@@ -343,7 +345,8 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
             _data,
             _roomId,
             _nickname,
-            _cts);
+            _cts,
+            SetLobbyClosed);
         FieldInfo? netHostField = AccessTools.Field(
             typeof(NetHostGameService),
             "_netHost");
@@ -420,8 +423,17 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
         bool recordedSlots = false;
         while (!cancellationToken.IsCancellationRequested)
         {
-            bool started = RunManager.Instance.IsInProgress;
-            if (started && !recordedSlots)
+            bool runInProgress = false;
+            try
+            {
+                runInProgress = RunManager.Instance.IsInProgress;
+            }
+            catch
+            {
+            }
+            bool started =
+                Volatile.Read(ref _lobbyClosed) != 0 || runInProgress;
+            if (runInProgress && !recordedSlots)
             {
                 recordedSlots = true;
                 try
@@ -447,12 +459,30 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
             }
             try
             {
-                await Task.Delay(1000, cancellationToken);
+                await _stateSignal.WaitAsync(
+                    TimeSpan.FromSeconds(1),
+                    cancellationToken);
             }
             catch (OperationCanceledException)
             {
                 break;
             }
+        }
+    }
+
+    private void SetLobbyClosed(bool isClosed)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+        Volatile.Write(ref _lobbyClosed, isClosed ? 1 : 0);
+        try
+        {
+            _stateSignal.Release();
+        }
+        catch (ObjectDisposedException)
+        {
         }
     }
 
@@ -514,6 +544,7 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
         {
             await RelayRuntimeHelpers.BestEffortAsync(_stateTask);
         }
+        _stateSignal.Dispose();
         if (_sessionBegun)
         {
             RelayNameDirectory.EndSession();
@@ -624,6 +655,7 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
     private RelayControlConnection? _control;
     private RelayDataSocket? _data;
     private string _clientToken = string.Empty;
+    private ulong _netId;
     private bool _sessionBegun;
     private int _disposed;
 
@@ -691,6 +723,7 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
         string? rejoinToken,
         CancellationToken cancellationToken)
     {
+        _netId = netId;
         JsonObject join = new()
         {
             ["action"] = "join_room",
@@ -767,6 +800,15 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
         {
             RelayRejoinStore.Forget(_serverHost, _serverPort, _roomId);
             RelayNetworkPause.Reset();
+        }
+        else if (eventName == "client_expired" &&
+                 ulong.TryParse(
+                     RelayApi.ReadString(element, "netId"),
+                     out ulong expiredNetId) &&
+                 expiredNetId == _netId)
+        {
+            RelayRejoinStore.Forget(_serverHost, _serverPort, _roomId);
+            _data?.Close("client_expired");
         }
         else if (eventName == "reconnect_state")
         {
@@ -858,7 +900,8 @@ internal sealed class WebSocketNetClient : NetClient
     // The game passes this value to Steam as steam_player_group. Host and
     // clients must report the same room identifier so friends are grouped
     // together in Steam's "playing with" status.
-    public override string GetRawLobbyIdentifier() => _runtime.RoomId;
+    public override string? GetRawLobbyIdentifier() =>
+        _connected ? _runtime.RoomId : null;
 
     public async Task ConnectAsync(CancellationToken cancellationToken)
     {
@@ -909,10 +952,21 @@ internal sealed class WebSocketNetClient : NetClient
                         message.Channel);
                     break;
                 case RelayInboundKind.Closed:
+                    if (!_connected)
+                    {
+                        break;
+                    }
                     _connected = false;
-                    _handler.OnDisconnectedFromHost(
-                        HostNetId,
-                        new NetErrorInfo(NetError.Timeout, selfInitiated: false));
+                    try
+                    {
+                        _handler.OnDisconnectedFromHost(
+                            HostNetId,
+                            new NetErrorInfo(NetError.Timeout, selfInitiated: false));
+                    }
+                    finally
+                    {
+                        _ = _runtime.DisposeAsync().AsTask();
+                    }
                     break;
             }
         }
@@ -934,21 +988,53 @@ internal sealed class WebSocketNetClient : NetClient
 
     public override void DisconnectFromHost(NetError reason, bool now)
     {
+        bool notifyLocally = _connected;
         _connected = false;
-        if (IsIntentionalDisconnect(reason))
-        {
-            _ = _runtime.LeaveAsync();
-        }
+        bool leaveRoom = ShouldLeaveRoom(reason);
         _runtime.Data.Close(reason.ToString());
+        _ = FinishDisconnectAsync(leaveRoom);
+        if (notifyLocally)
+        {
+            _handler.OnDisconnectedFromHost(
+                HostNetId,
+                new NetErrorInfo(reason, selfInitiated: true));
+        }
     }
 
-    private static bool IsIntentionalDisconnect(NetError reason) =>
-        reason is
+    private async Task FinishDisconnectAsync(bool leaveRoom)
+    {
+        try
+        {
+            if (leaveRoom)
+            {
+                await _runtime.LeaveAsync();
+            }
+        }
+        catch
+        {
+        }
+        finally
+        {
+            await _runtime.DisposeAsync();
+        }
+    }
+
+    private static bool ShouldLeaveRoom(NetError reason)
+    {
+        // Join rejects, handshake failures and run-level terminal errors must
+        // release the server seat immediately. Only transport failures keep
+        // the rejoin reservation alive.
+        return reason is
             NetError.Quit or
             NetError.QuitGameOver or
             NetError.HostAbandoned or
             NetError.Kicked or
-            NetError.CancelledJoin;
+            NetError.InvalidJoin or
+            NetError.CancelledJoin or
+            NetError.FailedToHost or
+            NetError.SecureConnectionFailed ||
+            (int)reason is >= 100 and < 200;
+    }
 }
 
 internal sealed class WebSocketNetHost : NetHost
@@ -957,6 +1043,7 @@ internal sealed class WebSocketNetHost : NetHost
     private readonly string _roomId;
     private readonly string _nickname;
     private readonly CancellationTokenSource _lifetime;
+    private readonly Action<bool> _setHostClosed;
     private readonly ConcurrentQueue<RelayInboundMessage> _inbound = new();
     private readonly HashSet<ulong> _peers = new();
     private bool _connected;
@@ -966,13 +1053,15 @@ internal sealed class WebSocketNetHost : NetHost
         RelayDataSocket data,
         string roomId,
         string nickname,
-        CancellationTokenSource lifetime)
+        CancellationTokenSource lifetime,
+        Action<bool> setHostClosed)
         : base(handler)
     {
         _data = data;
         _roomId = roomId;
         _nickname = nickname;
         _lifetime = lifetime;
+        _setHostClosed = setHostClosed;
         _data.MessageReceived += _inbound.Enqueue;
         _data.Closed += OnClosed;
     }
@@ -980,7 +1069,8 @@ internal sealed class WebSocketNetHost : NetHost
     public override bool IsConnected => _connected;
     public override ulong NetId => 1;
     public override IEnumerable<ulong> ConnectedPeerIds => _peers;
-    public override string GetRawLobbyIdentifier() => _roomId;
+    public override string? GetRawLobbyIdentifier() =>
+        _connected ? _roomId : null;
 
     internal void MarkConnected()
     {
@@ -1028,6 +1118,10 @@ internal sealed class WebSocketNetHost : NetHost
                         message.Channel);
                     break;
                 case RelayInboundKind.Closed:
+                    if (!_connected)
+                    {
+                        break;
+                    }
                     _connected = false;
                     _handler.OnDisconnected(
                         new NetErrorInfo(NetError.InternalError, selfInitiated: false));
@@ -1086,15 +1180,24 @@ internal sealed class WebSocketNetHost : NetHost
 
     public override void StopHost(NetError reason, bool now)
     {
+        bool notifyLocally = _connected;
         _connected = false;
         _data.Close(reason.ToString());
+        if (notifyLocally)
+        {
+            _handler.OnDisconnected(
+                new NetErrorInfo(reason, selfInitiated: true));
+        }
     }
 
     public override void SetHostIsClosed(bool isClosed)
     {
-        if (isClosed)
+        try
         {
-            _data.Close("host_closed");
+            _setHostClosed(isClosed);
+        }
+        catch (ObjectDisposedException)
+        {
         }
     }
 }
@@ -1115,7 +1218,7 @@ internal sealed class RelayDataSocket : IAsyncDisposable
             SingleReader = true,
             SingleWriter = false,
             AllowSynchronousContinuations = false,
-            FullMode = BoundedChannelFullMode.DropWrite
+            FullMode = BoundedChannelFullMode.Wait
         });
     private readonly CancellationTokenSource _cts = new();
     private Task? _receiveTask;
@@ -1191,11 +1294,21 @@ internal sealed class RelayDataSocket : IAsyncDisposable
             {
                 try
                 {
-                    await _socket.SendAsync(
-                        message.Bytes.AsMemory(),
-                        message.Type,
-                        endOfMessage: true,
-                        cancellationToken);
+                    if (message.Type == WebSocketMessageType.Close)
+                    {
+                        await _socket.CloseOutputAsync(
+                            WebSocketCloseStatus.NormalClosure,
+                            "remote_closed",
+                            cancellationToken);
+                    }
+                    else
+                    {
+                        await _socket.SendAsync(
+                            message.Bytes.AsMemory(),
+                            message.Type,
+                            endOfMessage: true,
+                            cancellationToken);
+                    }
                     message.Completion.TrySetResult(true);
                 }
                 catch
@@ -1221,8 +1334,19 @@ internal sealed class RelayDataSocket : IAsyncDisposable
 
     public void Close(string reason)
     {
-        if (Interlocked.Exchange(ref _closed, 1) != 0)
+        int previous = Interlocked.Exchange(ref _closed, 1);
+        if (previous != 0)
         {
+            if (previous == 2)
+            {
+                // Let the receive loop's queued close acknowledgement reach
+                // the peer before disposal cancels the send loop.
+                _cts.CancelAfter(TimeSpan.FromMilliseconds(200));
+            }
+            else
+            {
+                _cts.Cancel();
+            }
             return;
         }
         _cts.Cancel();
@@ -1258,6 +1382,7 @@ internal sealed class RelayDataSocket : IAsyncDisposable
                         cancellationToken);
                 if (type == WebSocketMessageType.Close)
                 {
+                    QueueCloseReply();
                     break;
                 }
                 if (type == WebSocketMessageType.Binary)
@@ -1283,10 +1408,31 @@ internal sealed class RelayDataSocket : IAsyncDisposable
         }
         finally
         {
-            if (Interlocked.Exchange(ref _closed, 2) == 0)
+            // Queue the terminal notification even for locally requested
+            // closes. Transports that initiate the close already clear their
+            // connected flag and ignore the duplicate; protocol paths such as
+            // client_expired rely on Update to notify game state.
+            if (Interlocked.Exchange(ref _closed, 2) != 2)
             {
                 Closed?.Invoke(failure);
             }
+        }
+    }
+
+    private void QueueCloseReply()
+    {
+        if (_socket.State != WebSocketState.CloseReceived)
+        {
+            return;
+        }
+        TaskCompletionSource<bool> completion = new(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!_sendQueue.Writer.TryWrite(new RelayOutboundMessage(
+                Array.Empty<byte>(),
+                WebSocketMessageType.Close,
+                completion)))
+        {
+            _socket.Abort();
         }
     }
 

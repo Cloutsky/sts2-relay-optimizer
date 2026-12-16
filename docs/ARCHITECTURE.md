@@ -49,10 +49,10 @@ WebSocket 数据适配器
 | `RelayRejoinStore` | 在本机保存可撤销的私有重连凭证 |
 | `RelayRunningJoin` | 接入原版运行中重连响应并重建场景 |
 | `RelayRejoinCoordinator` | 协调房主快照、等待、Checksum 校验和恢复 |
-| `RelayCombatStateRestorer` | 将房主战斗快照投影到新客户端 |
+| `RelayStateRestorer` | 将房主战斗与房间快照投影到新客户端 |
 | `RelaySaveSlots` | 旧 Steam 多人存档的槽位迁移 |
 | `RelayPatches` | 对原版联网入口和已确认的多人动作同步缺陷做最小范围修补 |
-| `RelayWire` | 客户端与服务器之间的数据包格式 |
+| `RelayApi` | 房间目录、HTTP 控制请求和控制 WebSocket；数据帧由 `RelayRuntime` 内的适配器编码 |
 
 模组不会维护第二套角色选择或局内状态机。它替换的是联网入口和传输路径，之后的游戏流程继续交给原版处理。
 
@@ -138,7 +138,7 @@ WebSocket 数据适配器
 
 房主通过 `ClientRejoinResponseMessage` 返回当前存档和 `NetFullCombatState`，模组再发送额外可靠消息，补充动作、Hook、Checksum、在线玩家和怪物状态机信息。客户端恢复后必须生成相同 Checksum，否则本次恢复失败并解除全房等待。
 
-该功能仍属于开发版，详细状态范围和限制见[进行中对局恢复](REJOIN.md)。
+该功能在 `1.5.0` 中仍属于实验性功能，详细状态范围和限制见[进行中对局恢复](REJOIN.md)。
 
 ## 10. 安全边界
 
@@ -162,4 +162,4 @@ WebSocket 数据适配器
 - 进行中恢复要求房主保持游戏运行；服务器重启会同时清除重连席位。
 - 真实网络质量取决于中转服务器到各玩家的链路，服务器程序本身不能消除公网拥塞。
 
-架构源码与补丁测试位于项目的 `mod/`、`server/` 和 `tests/` 目录。修改联网协议时，应同步检查客户端和服务器两份 `RelayWire` 实现。
+架构源码与补丁测试位于项目的 `mod/`、`server/` 和 `tests/` 目录。当前 HTTP/WebSocket 运行链路不使用两份历史 `RelayWire` 编解码实现；修改协议时应检查客户端 `RelayDataSocket`、控制消息和服务器 `WebRelayServer`。完整维护入口见[项目总览与维护地图](PROJECT.md)。

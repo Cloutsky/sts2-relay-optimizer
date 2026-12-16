@@ -257,9 +257,9 @@ turn loop died
 - 普通修复同步更新 `VERSION`、模组清单和发布说明。
 - 只有允许所有玩家升级房间兼容版本时，才更新 `CLIENT_VERSION` 与 `RelayBuildInfo.ModVersion`。
 - 修改客户端与服务器线格式时，同步更新 `ProtocolVersion`。
-- 客户端与服务器二进制必须来自同一轮构建。
-- 创意工坊模组、GitHub 服务器附件和页面文字必须同步发布。
-- 当前终版是创意工坊 `1.1.1`；公开服务器仍为 `v1.1.0`，未发布与之同号的服务器二进制。
+- 发生协议或兼容变化、需要两端联合更新时，客户端与服务器二进制必须来自同一轮验证过的构建；普通单端发布可保留已验证的另一端版本。
+- 创意工坊模组、GitHub 服务器附件和页面文字按本次受影响的渠道同步更新。
+- 当前发布基线是客户端和服务器 `1.5.0`；各组件仍可能因独立发布而不同号，实际值以根目录版本文件、源码常量和发布记录为准。
 - 每次发布在 `CHANGELOG.md` 追加记录，并在 `releases/` 保存实际发布的不可变副本。
 
 ## 6. 一键提交与发布
@@ -278,8 +278,8 @@ pwsh -NoProfile -File .\scripts\release-update.ps1 `
 差异判断模组与服务端是否改变：
 
 - 模组改变：修补丁号或功能号，同步 `VERSION`、模组清单、创意工坊说明和更新
-  记录，构建并运行测试，更新已安装模组与发布器 `content/`，再运行
-  `ModUploader.exe upload`。
+  记录，构建并运行测试，更新发布器 `content/`，再运行 `ModUploader.exe upload`。
+  发布流程不会向游戏的 `mods` 目录复制模组文件，客户端由 Steam 创意工坊订阅更新。
 - 服务器改变：更新 `SERVER_VERSION`，生成 Windows/Linux 压缩包，推送到
   `codex/automation-release` 源码分支，并创建 `server-v<版本>` GitHub Release。
 - 只改服务器时不上传未变化的模组；只改模组时不创建服务器 Release。
@@ -389,8 +389,8 @@ System.IO.IOException: The file ... already exists.
 
 发布前：
 
-- [ ] 游戏版本、模组版本和服务器版本已经统一。
-- [ ] `RelayBuildInfo`、模组清单、`build.ps1` 和 `workshop.json` 版本一致。
+- [ ] 游戏兼容版本和本次新增交付物对应的组件版本已经核对；不要求客户端与服务器强行同号。
+- [ ] `VERSION`、模组清单、`build.ps1` 和 `workshop.json` 的包版本一致，`CLIENT_VERSION` 与 `RelayBuildInfo.ModVersion` 的兼容版本一致。
 - [ ] 补丁探针通过。
 - [ ] 服务器冒烟测试通过。
 - [ ] 两台真实游戏完成联机、断线和恢复验收。

@@ -536,12 +536,20 @@ try
         "_runtime",
         BindingFlags.Instance | BindingFlags.NonPublic)!
         .SetValue(presenceClient, presenceRuntime);
+    webSocketNetClientType.GetField(
+        "_connected",
+        BindingFlags.Instance | BindingFlags.NonPublic)!
+        .SetValue(presenceClient, true);
     object presenceHost = RuntimeHelpers.GetUninitializedObject(
         webSocketNetHostType);
     webSocketNetHostType.GetField(
         "_roomId",
         BindingFlags.Instance | BindingFlags.NonPublic)!
         .SetValue(presenceHost, PresenceGroupProbe);
+    webSocketNetHostType.GetField(
+        "_connected",
+        BindingFlags.Instance | BindingFlags.NonPublic)!
+        .SetValue(presenceHost, true);
     string clientPresenceGroup = (string)webSocketNetClientType.GetMethod(
         "GetRawLobbyIdentifier",
         BindingFlags.Instance | BindingFlags.Public)!
@@ -810,6 +818,204 @@ try
                 resumeMessageType.GetField("room")!
                     .GetValue(deserialized))! == "room-fingerprint";
 
+    Type webSocketHostType = mod.GetType(
+        "Sts2RelayOptimizer.WebSocketNetHost",
+        throwOnError: true)!;
+    Type relayDataSocketType = mod.GetType(
+        "Sts2RelayOptimizer.RelayDataSocket",
+        throwOnError: true)!;
+    object relayDataSocket = Activator.CreateInstance(
+        relayDataSocketType,
+        BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public,
+        binder: null,
+        args: new object[] { "127.0.0.1", 1, "/ws/data", "probe-token" },
+        culture: null)!;
+    object webSocketHost = RuntimeHelpers.GetUninitializedObject(webSocketHostType);
+    webSocketHostType.GetField(
+        "_data",
+        BindingFlags.Instance | BindingFlags.NonPublic)!
+        .SetValue(webSocketHost, relayDataSocket);
+    List<bool> lobbyClosedSignals = new();
+    Action<bool> onLobbyClosed = lobbyClosedSignals.Add;
+    webSocketHostType.GetField(
+        "_setHostClosed",
+        BindingFlags.Instance | BindingFlags.NonPublic)?
+        .SetValue(webSocketHost, onLobbyClosed);
+    MethodInfo setHostIsClosed = webSocketHostType.GetMethod(
+        "SetHostIsClosed",
+        BindingFlags.Instance | BindingFlags.Public)!;
+    setHostIsClosed.Invoke(webSocketHost, new object[] { true });
+    setHostIsClosed.Invoke(webSocketHost, new object[] { false });
+    int dataCloseRequested = (int)relayDataSocketType.GetField(
+        "_closed",
+        BindingFlags.Instance | BindingFlags.NonPublic)!
+        .GetValue(relayDataSocket)!;
+    bool hostClosePreservesData =
+        dataCloseRequested == 0 &&
+        lobbyClosedSignals.SequenceEqual(new[] { true, false });
+
+    Type netHostBaseType = game.GetType(
+        "MegaCrit.Sts2.Core.Multiplayer.Transport.NetHost",
+        throwOnError: true)!;
+    Type netClientBaseType = game.GetType(
+        "MegaCrit.Sts2.Core.Multiplayer.Transport.NetClient",
+        throwOnError: true)!;
+    Type[] gameTypes = game.GetTypes();
+    Type netHostHandlerType = gameTypes.Single(type =>
+        type.Name == "INetHostHandler");
+    Type netClientHandlerType = gameTypes.Single(type =>
+        type.Name == "INetClientHandler");
+    Type netErrorType = game.GetType(
+        "MegaCrit.Sts2.Core.Entities.Multiplayer.NetError",
+        throwOnError: true)!;
+
+    ProbeDispatchProxy.Calls.Clear();
+    object hostHandler = DispatchProxy.Create(
+        netHostHandlerType,
+        typeof(ProbeDispatchProxy));
+    netHostBaseType.GetField(
+        "_handler",
+        BindingFlags.Instance | BindingFlags.NonPublic)!
+        .SetValue(webSocketHost, hostHandler);
+    webSocketHostType.GetField(
+        "_connected",
+        BindingFlags.Instance | BindingFlags.NonPublic)!
+        .SetValue(webSocketHost, true);
+    webSocketHostType.GetField(
+        "_roomId",
+        BindingFlags.Instance | BindingFlags.NonPublic)!
+        .SetValue(webSocketHost, "probe-host-room");
+    webSocketHostType.GetMethod(
+        "StopHost",
+        BindingFlags.Instance | BindingFlags.Public)!
+        .Invoke(
+            webSocketHost,
+            new object[]
+            {
+                Enum.Parse(netErrorType, "Quit"),
+                true
+            });
+    bool hostStopNotifiesLocally =
+        ProbeDispatchProxy.Calls.Contains("OnDisconnected") &&
+        (int)relayDataSocketType.GetField(
+            "_closed",
+            BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(relayDataSocket)! == 1 &&
+        webSocketHostType.GetMethod(
+            "GetRawLobbyIdentifier",
+            BindingFlags.Instance | BindingFlags.Public)!
+            .Invoke(webSocketHost, null) == null;
+
+    ProbeDispatchProxy.Calls.Clear();
+    Type webSocketClientType = mod.GetType(
+        "Sts2RelayOptimizer.WebSocketNetClient",
+        throwOnError: true)!;
+    Type transportRuntimeType = mod.GetType(
+        "Sts2RelayOptimizer.RelayClientRuntime",
+        throwOnError: true)!;
+    object relayClientRuntime = RuntimeHelpers.GetUninitializedObject(
+        transportRuntimeType);
+    transportRuntimeType.GetField(
+        "_roomId",
+        BindingFlags.Instance | BindingFlags.NonPublic)!
+        .SetValue(relayClientRuntime, "probe-client-room");
+    object relayClientDataSocket = Activator.CreateInstance(
+        relayDataSocketType,
+        BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public,
+        binder: null,
+        args: new object[] { "127.0.0.1", 1, "/ws/data", "probe-client-token" },
+        culture: null)!;
+    transportRuntimeType.GetField(
+        "_data",
+        BindingFlags.Instance | BindingFlags.NonPublic)!
+        .SetValue(relayClientRuntime, relayClientDataSocket);
+    object webSocketClient = RuntimeHelpers.GetUninitializedObject(
+        webSocketClientType);
+    netClientBaseType.GetField(
+        "_handler",
+        BindingFlags.Instance | BindingFlags.NonPublic)!
+        .SetValue(
+            webSocketClient,
+            DispatchProxy.Create(
+                netClientHandlerType,
+                typeof(ProbeDispatchProxy)));
+    webSocketClientType.GetField(
+        "_runtime",
+        BindingFlags.Instance | BindingFlags.NonPublic)!
+        .SetValue(webSocketClient, relayClientRuntime);
+    webSocketClientType.GetField(
+        "_netId",
+        BindingFlags.Instance | BindingFlags.NonPublic)!
+        .SetValue(webSocketClient, 42ul);
+    webSocketClientType.GetField(
+        "_connected",
+        BindingFlags.Instance | BindingFlags.NonPublic)!
+        .SetValue(webSocketClient, true);
+    webSocketClientType.GetMethod(
+        "DisconnectFromHost",
+        BindingFlags.Instance | BindingFlags.Public)!
+        .Invoke(
+            webSocketClient,
+            new object[]
+            {
+                Enum.Parse(netErrorType, "Timeout"),
+                true
+            });
+    bool clientDisconnectNotifiesLocally =
+        ProbeDispatchProxy.Calls.Contains(
+            "OnDisconnectedFromHost") &&
+        (int)relayDataSocketType.GetField(
+            "_closed",
+            BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(relayClientDataSocket)! == 1 &&
+        webSocketClientType.GetMethod(
+            "GetRawLobbyIdentifier",
+            BindingFlags.Instance | BindingFlags.Public)!
+            .Invoke(webSocketClient, null) == null;
+    MethodInfo? shouldLeaveRoom = webSocketClientType.GetMethod(
+        "ShouldLeaveRoom",
+        BindingFlags.Static | BindingFlags.NonPublic);
+    string[] terminalDisconnectReasons =
+    {
+        "InvalidJoin",
+        "CancelledJoin",
+        "LobbyFull",
+        "RunInProgress",
+        "VersionMismatch",
+        "StateDivergence",
+        "ModMismatch",
+        "InvalidHandshake"
+    };
+    string[] rejoinableDisconnectReasons =
+    {
+        "None",
+        "NoInternet",
+        "Timeout",
+        "InternalError",
+        "UnknownNetworkError",
+        "RateLimited",
+        "TryAgainLater"
+    };
+    bool disconnectReasonClassification =
+        shouldLeaveRoom != null &&
+        terminalDisconnectReasons.All(name =>
+            (bool)shouldLeaveRoom.Invoke(
+                null,
+                new object[] { Enum.Parse(netErrorType, name) })!) &&
+        rejoinableDisconnectReasons.All(name =>
+            !(bool)shouldLeaveRoom.Invoke(
+                null,
+                new object[] { Enum.Parse(netErrorType, name) })!);
+    MethodInfo? finishDisconnect = webSocketClientType.GetMethod(
+        "FinishDisconnectAsync",
+        BindingFlags.Instance | BindingFlags.NonPublic);
+    bool runtimeReleasedAfterDisconnect = finishDisconnect != null;
+    bool transportDisconnectContracts =
+        hostStopNotifiesLocally &&
+        clientDisconnectNotifiesLocally &&
+        disconnectReasonClassification &&
+        runtimeReleasedAfterDisconnect;
+
     Console.WriteLine(
         $"PASS: mod assembly loaded against sts2 {game.GetName().Version}; " +
         $"target methods patched={patchedMethods.Length}; " +
@@ -835,7 +1041,9 @@ try
         $"rich-presence-grouping={richPresenceGrouping}; " +
         $"combat-card-id-schema={combatCardIdSchema}; " +
         $"room-state-schema={roomStateSchema}; " +
-        $"resume-message={resumeMessageSchema && resumeRoundTrip}");
+        $"resume-message={resumeMessageSchema && resumeRoundTrip}; " +
+        $"host-close-preserves-data={hostClosePreservesData}; " +
+        $"transport-disconnect-contracts={transportDisconnectContracts}");
     return patchedMethods.Length > 0 &&
         forcedEndTurnPatched &&
         endTurnStatePatched &&
@@ -862,7 +1070,9 @@ try
         combatCardIdSchema &&
         roomStateSchema &&
         resumeMessageSchema &&
-        resumeRoundTrip
+        resumeRoundTrip &&
+        hostClosePreservesData &&
+        transportDisconnectContracts
         ? 0
         : 1;
 }
@@ -870,5 +1080,21 @@ catch (Exception error)
 {
     Console.Error.WriteLine(error);
     return 1;
+}
+
+class ProbeDispatchProxy : DispatchProxy
+{
+    public static List<string> Calls { get; } = new();
+
+    protected override object? Invoke(
+        MethodInfo? targetMethod,
+        object?[]? args)
+    {
+        if (targetMethod != null)
+        {
+            Calls.Add(targetMethod.Name);
+        }
+        return null;
+    }
 }
 

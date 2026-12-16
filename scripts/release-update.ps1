@@ -462,14 +462,13 @@ $changelogPath = Join-Path $projectRoot 'CHANGELOG.md'
 $workshopRoot = Join-Path $UploaderRoot 'sts2_relay_optimizer'
 $workshopJson = Join-Path $workshopRoot 'workshop.json'
 $workshopContent = Join-Path $workshopRoot 'content'
-$installer = Join-Path $projectRoot 'scripts\install-mod.ps1'
 $builder = Join-Path $projectRoot 'scripts\build.ps1'
 $uploader = Join-Path $UploaderRoot 'ModUploader.exe'
 
 if (-not (Test-Path -LiteralPath (Join-Path $projectRoot '.git'))) {
     throw "Not a Git repository: $projectRoot"
 }
-foreach ($path in @($manifestPath, $clientVersionPath, $changelogPath, $workshopJson, $installer, $builder)) {
+foreach ($path in @($manifestPath, $clientVersionPath, $changelogPath, $workshopJson, $builder)) {
     if (-not (Test-Path -LiteralPath $path)) {
         throw "Required project file not found: $path"
     }
@@ -672,7 +671,7 @@ $plan = [pscustomobject]@{
     ClientVersion = "$oldClientVersion -> $newClientVersion"
     ServerChanged = $serverChanged
     ServerVersion = "$oldServerVersion -> $newServerVersion"
-    Steam = if ($modChanged) { if ($SkipSteamUpload) { 'sync only' } else { 'sync and upload' } } else { 'skipped' }
+    Steam = if ($modChanged) { if ($SkipSteamUpload) { 'workshop content only' } else { 'workshop upload' } } else { 'skipped' }
     GitHubRelease = if ($serverChanged -and -not $SkipGitHubRelease) { "server-v$newServerVersion" } else { 'skipped' }
 }
 
@@ -790,13 +789,7 @@ if (-not $SkipTests) {
 $workshopArchive = $null
 $serverArchive = $null
 if ($modChanged) {
-    Write-Output 'Synchronizing installed mod and workshop content...'
-    if (-not $SkipSteamUpload) {
-        & $installer -GameRoot $GameRoot
-        if ($LASTEXITCODE -ne 0) {
-            throw 'Installed mod synchronization failed.'
-        }
-    }
+    Write-Output 'Synchronizing Steam Workshop content...'
     Replace-DirectoryContent `
         -Source (Join-Path $projectRoot 'dist\sts2_relay_optimizer') `
         -Target $workshopContent `

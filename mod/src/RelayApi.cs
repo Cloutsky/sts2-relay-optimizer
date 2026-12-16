@@ -545,6 +545,21 @@ internal sealed class RelayControlConnection : IAsyncDisposable
                     cancellationToken);
                 if (result.MessageType == WebSocketMessageType.Close)
                 {
+                    try
+                    {
+                        if (socket.State == WebSocketState.CloseReceived)
+                        {
+                            using CancellationTokenSource closeTimeout =
+                                new(TimeSpan.FromSeconds(2));
+                            await socket.CloseOutputAsync(
+                                WebSocketCloseStatus.NormalClosure,
+                                "remote_closed",
+                                closeTimeout.Token);
+                        }
+                    }
+                    catch
+                    {
+                    }
                     break;
                 }
                 message.Write(buffer, 0, result.Count);
@@ -642,7 +657,7 @@ internal sealed class RelayControlConnection : IAsyncDisposable
             {
                 using CancellationTokenSource closeTimeout =
                     new(TimeSpan.FromSeconds(2));
-                await socket.CloseAsync(
+                await socket.CloseOutputAsync(
                     WebSocketCloseStatus.NormalClosure,
                     "client_closed",
                     closeTimeout.Token);

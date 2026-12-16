@@ -1,14 +1,21 @@
 [CmdletBinding()]
 param(
-    [int]$Port = 39231
+    [int]$Port = 39231,
+    [string]$ServerExecutable = '',
+    [switch]$SkipIdleRetentionTest,
+    [switch]$SkipSlowPeerIsolationTest
 )
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $publishedServer = Join-Path $root 'dist\relay-server\windows-x64\Sts2RelayServer.exe'
 $serverDll = Join-Path $root 'server\bin\Release\net9.0\Sts2RelayServer.dll'
+$useSpecifiedServer = -not [string]::IsNullOrWhiteSpace($ServerExecutable)
+if ($useSpecifiedServer) {
+    $publishedServer = [IO.Path]::GetFullPath($ServerExecutable)
+}
 if (-not (Test-Path -LiteralPath $publishedServer) -and
-    -not (Test-Path -LiteralPath $serverDll)) {
+    (-not (Test-Path -LiteralPath $serverDll) -or $useSpecifiedServer)) {
     throw 'Server build not found.'
 }
 
@@ -31,6 +38,20 @@ $replacementData = $null
 $clientControl = $null
 $expiryControl = $null
 $expiryHostData = $null
+$idleControl = $null
+$idleHostData = $null
+$idleClientData = $null
+$isolationControl = $null
+$isolationHostData = $null
+$stalledTcp = $null
+$stalledStream = $null
+$healthyClientData = $null
+$staleControl = $null
+$staleHostData = $null
+$staleClientData = $null
+$expiredControl = $null
+$expiredHostData = $null
+$expiredClientData = $null
 $multiControl = $null
 $multiHostData = $null
 $multiClients = @()
@@ -55,6 +76,23 @@ function Receive-Text($Socket, [byte[]]$Buffer) {
     return [pscustomobject]@{
         Result = $result
         Text = [Text.Encoding]::UTF8.GetString($Buffer, 0, $result.Count)
+    }
+}
+
+function Receive-WithTimeout($Socket, [byte[]]$Buffer, [int]$Milliseconds) {
+    $timeout = [Threading.CancellationTokenSource]::new($Milliseconds)
+    try {
+        $segment = [ArraySegment[byte]]::new($Buffer)
+        $result = $Socket.ReceiveAsync(
+            $segment,
+            $timeout.Token).GetAwaiter().GetResult()
+        return [pscustomobject]@{
+            Result = $result
+            Text = [Text.Encoding]::UTF8.GetString($Buffer, 0, $result.Count)
+        }
+    }
+    finally {
+        $timeout.Dispose()
     }
 }
 
@@ -88,9 +126,58 @@ function Read-BeInt32([byte[]]$Buffer, [int]$Offset) {
     return [int]$value
 }
 
+function Connect-StalledWebSocket([Uri]$Uri) {
+    $client = [Net.Sockets.TcpClient]::new()
+    try {
+        # Keep the advertised receive window tiny and never read WebSocket
+        # frames after the upgrade response. Server writes must hit backpressure.
+        $client.ReceiveBufferSize = 1024
+        $client.NoDelay = $true
+        $client.Connect($Uri.Host, $Uri.Port)
+        $stream = $client.GetStream()
+        $keyBytes = [Security.Cryptography.RandomNumberGenerator]::GetBytes(16)
+        $key = [Convert]::ToBase64String($keyBytes)
+        $request = @(
+            "GET $($Uri.PathAndQuery) HTTP/1.1"
+            "Host: $($Uri.Authority)"
+            'Upgrade: websocket'
+            'Connection: Upgrade'
+            "Sec-WebSocket-Key: $key"
+            'Sec-WebSocket-Version: 13'
+            ''
+            ''
+        ) -join "`r`n"
+        $requestBytes = [Text.Encoding]::ASCII.GetBytes($request)
+        $stream.Write($requestBytes, 0, $requestBytes.Length)
+        $stream.Flush()
+        $header = [Text.StringBuilder]::new()
+        while (-not $header.ToString().EndsWith("`r`n`r`n")) {
+            $value = $stream.ReadByte()
+            if ($value -lt 0) {
+                throw 'Raw WebSocket connection closed during upgrade.'
+            }
+            $null = $header.Append([char]$value)
+            if ($header.Length -gt 8192) {
+                throw 'Raw WebSocket upgrade response header was too large.'
+            }
+        }
+        if (-not $header.ToString().StartsWith('HTTP/1.1 101')) {
+            throw "Raw WebSocket upgrade failed: $($header.ToString().Split("`r`n")[0])"
+        }
+        return [pscustomobject]@{
+            Client = $client
+            Stream = $stream
+        }
+    }
+    catch {
+        $client.Dispose()
+        throw
+    }
+}
+
 try {
     $psi = [Diagnostics.ProcessStartInfo]::new()
-    if (Test-Path -LiteralPath $serverDll) {
+    if (-not $useSpecifiedServer -and (Test-Path -LiteralPath $serverDll)) {
         $psi.FileName = 'dotnet'
         $psi.ArgumentList.Add($serverDll)
     } else {
@@ -569,6 +656,404 @@ try {
         throw 'Room remained listed after the host disconnect grace period.'
     }
 
+    if (-not $SkipIdleRetentionTest) {
+    $idleRoom = Invoke-Control @{
+        action = 'create_room'
+        protocol = 4
+        roomName = 'Idle Client'
+        nickname = 'Idle Host'
+        netId = '1'
+        maxPlayers = 2
+        modVersion = '1.4.0'
+        reconnectEnabled = $false
+    }
+    $idleControl = [Net.WebSockets.ClientWebSocket]::new()
+    $null = $idleControl.ConnectAsync(
+        [Uri]"ws://127.0.0.1:$Port/ws/control?token=$($idleRoom.controlToken)",
+        [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+    $null = Receive-Text $idleControl $buffer
+    $idleHostData = [Net.WebSockets.ClientWebSocket]::new()
+    $null = $idleHostData.ConnectAsync(
+        [Uri]"ws://127.0.0.1:$Port/ws/data?token=$($idleRoom.controlToken)",
+        [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+    $idleClientId = [uint64]760000000000000099
+    $idleJoin = Invoke-Control @{
+        action = 'join_room'
+        protocol = 4
+        roomId = $idleRoom.roomId
+        nickname = 'Idle Client'
+        netId = $idleClientId.ToString()
+        modVersion = '1.4.0'
+        reconnectEnabled = $false
+    }
+    if (-not $idleJoin.ok) {
+        throw "Idle client join failed: $($idleJoin.error)"
+    }
+    $idleClientData = [Net.WebSockets.ClientWebSocket]::new()
+    $null = $idleClientData.ConnectAsync(
+        [Uri]"ws://127.0.0.1:$Port/ws/data?token=$($idleJoin.controlToken)",
+        [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+    $null = Receive-Text $idleClientData $buffer
+    $null = Receive-Text $idleHostData $buffer
+
+    # A connected data socket may legitimately carry no application payload
+    # while the game is loading. It must outlive GraceSeconds and keep relaying.
+    Start-Sleep -Seconds 7
+    $idleList = Invoke-Control @{
+        action = 'list_rooms'
+        protocol = 4
+    }
+    $idleEntry = @($idleList.rooms | Where-Object roomId -eq $idleRoom.roomId)
+    if ($idleEntry.Count -ne 1 -or
+        @($idleEntry[0].players | Where-Object name -eq 'Idle Client').Count -ne 1) {
+        throw 'Server expired a connected client that was temporarily silent.'
+    }
+    $idleFrame = [byte[]]::new(13 + 1)
+    Write-BeUInt64 $idleFrame 0 $idleClientId
+    $idleFrame[8] = 2
+    Write-BeInt32 $idleFrame 9 0
+    $idleFrame[13] = 77
+    $null = $idleHostData.SendAsync(
+        [ArraySegment[byte]]::new($idleFrame),
+        [Net.WebSockets.WebSocketMessageType]::Binary,
+        $true,
+        [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+    $idleReceiveToken = [Threading.CancellationTokenSource]::new(3000)
+    $idleResult = $idleClientData.ReceiveAsync(
+        [ArraySegment[byte]]::new($buffer),
+        $idleReceiveToken.Token).GetAwaiter().GetResult()
+    $idleReceiveToken.Dispose()
+    if ($idleResult.MessageType -ne [Net.WebSockets.WebSocketMessageType]::Binary -or
+        $buffer[13] -ne 77) {
+        throw 'Connected idle client stopped receiving relayed data.'
+    }
+    $idleClosed = Invoke-Control @{
+        action = 'close_room'
+        hostToken = $idleRoom.hostToken
+    }
+    if (-not $idleClosed.ok) {
+        throw "Idle room close failed: $($idleClosed.error)"
+    }
+    }
+
+    if (-not $SkipSlowPeerIsolationTest) {
+    $isolationRoom = Invoke-Control @{
+        action = 'create_room'
+        protocol = 4
+        roomName = 'Slow Peer Isolation'
+        nickname = 'Isolation Host'
+        netId = '1'
+        maxPlayers = 3
+        modVersion = '1.4.0'
+        reconnectEnabled = $true
+    }
+    $isolationControl = [Net.WebSockets.ClientWebSocket]::new()
+    $null = $isolationControl.ConnectAsync(
+        [Uri]"ws://127.0.0.1:$Port/ws/control?token=$($isolationRoom.controlToken)",
+        [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+    $null = Receive-Text $isolationControl $buffer
+    $isolationHostData = [Net.WebSockets.ClientWebSocket]::new()
+    $null = $isolationHostData.ConnectAsync(
+        [Uri]"ws://127.0.0.1:$Port/ws/data?token=$($isolationRoom.controlToken)",
+        [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+    $stalledClientId = [uint64]760000000000000101
+    $healthyClientId = [uint64]760000000000000102
+    $stalledJoin = Invoke-Control @{
+        action = 'join_room'
+        protocol = 4
+        roomId = $isolationRoom.roomId
+        nickname = 'Stalled Client'
+        netId = $stalledClientId.ToString()
+        modVersion = '1.4.0'
+        reconnectEnabled = $true
+    }
+    $healthyJoin = Invoke-Control @{
+        action = 'join_room'
+        protocol = 4
+        roomId = $isolationRoom.roomId
+        nickname = 'Healthy Client'
+        netId = $healthyClientId.ToString()
+        modVersion = '1.4.0'
+        reconnectEnabled = $true
+    }
+    if (-not $stalledJoin.ok -or -not $healthyJoin.ok) {
+        throw 'Slow-peer isolation clients could not join.'
+    }
+    # Intentionally never read WebSocket frames after the HTTP upgrade,
+    # causing server-side backpressure when a large host frame is addressed
+    # to it.
+    $stalledSocket = Connect-StalledWebSocket(
+        [Uri]"ws://127.0.0.1:$Port/ws/data?token=$($stalledJoin.controlToken)")
+    $stalledTcp = $stalledSocket.Client
+    $stalledStream = $stalledSocket.Stream
+    $healthyClientData = [Net.WebSockets.ClientWebSocket]::new()
+    $null = $healthyClientData.ConnectAsync(
+        [Uri]"ws://127.0.0.1:$Port/ws/data?token=$($healthyJoin.controlToken)",
+        [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+    $null = Receive-Text $healthyClientData $buffer
+    $null = Receive-Text $isolationHostData $buffer
+    $null = Receive-Text $isolationHostData $buffer
+
+    $largeFrameSize = 13 + (24 * 1024 * 1024)
+    $largeFrame = [byte[]]::new($largeFrameSize)
+    Write-BeUInt64 $largeFrame 0 $stalledClientId
+    $largeFrame[8] = 2
+    Write-BeInt32 $largeFrame 9 0
+    for ($i = 0; $i -lt 2; $i++) {
+        $null = $isolationHostData.SendAsync(
+            [ArraySegment[byte]]::new($largeFrame),
+            [Net.WebSockets.WebSocketMessageType]::Binary,
+            $true,
+            [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+    }
+    Remove-Variable largeFrame
+    Start-Sleep -Seconds 1
+
+    # The stalled destination is still inside its 10-second send timeout. A
+    # host message to a different client must nevertheless arrive immediately;
+    # per-peer queues must not create whole-room head-of-line blocking.
+    $goodFrame = [byte[]]::new(13 + 1)
+    Write-BeUInt64 $goodFrame 0 $healthyClientId
+    $goodFrame[8] = 2
+    Write-BeInt32 $goodFrame 9 0
+    $goodFrame[13] = 88
+    $null = $isolationHostData.SendAsync(
+        [ArraySegment[byte]]::new($goodFrame),
+        [Net.WebSockets.WebSocketMessageType]::Binary,
+        $true,
+        [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+    $healthyReceive = [Threading.CancellationTokenSource]::new(3000)
+    try {
+        $healthyResult = $healthyClientData.ReceiveAsync(
+            [ArraySegment[byte]]::new($buffer),
+            $healthyReceive.Token).GetAwaiter().GetResult()
+    }
+    finally {
+        $healthyReceive.Dispose()
+    }
+    if ($healthyResult.MessageType -ne [Net.WebSockets.WebSocketMessageType]::Binary -or
+        $buffer[13] -ne 88) {
+        throw 'A stalled peer blocked host traffic to a healthy peer.'
+    }
+
+    Start-Sleep -Seconds 11
+    $afterSlowPeer = Invoke-Control @{
+        action = 'list_rooms'
+        protocol = 4
+    }
+    if (-not $afterSlowPeer.ok) {
+        throw 'Server stopped responding after a slow peer send timed out.'
+    }
+    $sawSlowPeerDisconnect = $false
+    for ($i = 0; $i -lt 3; $i++) {
+        $isolationReceive = [Threading.CancellationTokenSource]::new(3000)
+        try {
+            $result = $isolationHostData.ReceiveAsync(
+                [ArraySegment[byte]]::new($buffer),
+                $isolationReceive.Token).GetAwaiter().GetResult()
+        }
+        finally {
+            $isolationReceive.Dispose()
+        }
+        if ($result.MessageType -eq [Net.WebSockets.WebSocketMessageType]::Text) {
+            $eventText = [Text.Encoding]::UTF8.GetString(
+                $buffer, 0, $result.Count)
+            if ($eventText -match '"event"\s*:\s*"peer_disconnected"' -and
+                $eventText -match $stalledClientId.ToString()) {
+                $sawSlowPeerDisconnect = $true
+                break
+            }
+        }
+    }
+    if (-not $sawSlowPeerDisconnect) {
+        throw 'Host did not receive peer_disconnected for the isolated slow peer.'
+    }
+    $isolationClosed = Invoke-Control @{
+        action = 'close_room'
+        hostToken = $isolationRoom.hostToken
+    }
+    if (-not $isolationClosed.ok) {
+        throw "Slow-peer room close failed: $($isolationClosed.error)"
+    }
+    }
+
+    $staleRoom = Invoke-Control @{
+        action = 'create_room'
+        protocol = 4
+        roomName = 'Stale Data Session'
+        nickname = 'Stale Host'
+        netId = '1'
+        maxPlayers = 2
+        modVersion = '1.4.0'
+        reconnectEnabled = $false
+    }
+    $staleHostData = [Net.WebSockets.ClientWebSocket]::new()
+    $null = $staleHostData.ConnectAsync(
+        [Uri]"ws://127.0.0.1:$Port/ws/data?token=$($staleRoom.controlToken)",
+        [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+    $staleClientId = [uint64]760000000000000103
+    $staleJoin = Invoke-Control @{
+        action = 'join_room'
+        protocol = 4
+        roomId = $staleRoom.roomId
+        nickname = 'Stale Client'
+        netId = $staleClientId.ToString()
+        modVersion = '1.4.0'
+        reconnectEnabled = $false
+    }
+    if (-not $staleJoin.ok) {
+        throw "Stale-session client join failed: $($staleJoin.error)"
+    }
+    $staleControl = [Net.WebSockets.ClientWebSocket]::new()
+    $null = $staleControl.ConnectAsync(
+        [Uri]"ws://127.0.0.1:$Port/ws/control?token=$($staleJoin.controlToken)",
+        [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+    $staleClientData = [Net.WebSockets.ClientWebSocket]::new()
+    $null = $staleClientData.ConnectAsync(
+        [Uri]"ws://127.0.0.1:$Port/ws/data?token=$($staleJoin.controlToken)",
+        [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+    $null = Receive-Text $staleClientData $buffer
+    $null = Receive-Text $staleHostData $buffer
+    $firstStaleFrame = [byte[]]::new(5 + 1)
+    $firstStaleFrame[0] = 2
+    Write-BeInt32 $firstStaleFrame 1 0
+    $firstStaleFrame[5] = 11
+    $null = $staleClientData.SendAsync(
+        [ArraySegment[byte]]::new($firstStaleFrame),
+        [Net.WebSockets.WebSocketMessageType]::Binary,
+        $true,
+        [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+    $activeRelay = Receive-Text $staleHostData $buffer
+    if ($activeRelay.Result.MessageType -ne [Net.WebSockets.WebSocketMessageType]::Binary -or
+        $buffer[13] -ne 11) {
+        throw 'Active stale-session control frame was not relayed.'
+    }
+    $staleLeft = Invoke-Control @{
+        action = 'leave_room'
+        clientToken = $staleJoin.clientToken
+    }
+    if (-not $staleLeft.ok) {
+        throw "Stale-session leave failed: $($staleLeft.error)"
+    }
+    $leftEvent = Receive-Text $staleHostData $buffer
+    if ($leftEvent.Text -notmatch '"event"\s*:\s*"peer_disconnected"') {
+        throw "Host missed stale-session leave event: $($leftEvent.Text)"
+    }
+    try {
+        $null = $staleClientData.SendAsync(
+            [ArraySegment[byte]]::new($firstStaleFrame),
+            [Net.WebSockets.WebSocketMessageType]::Binary,
+            $true,
+            [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+    }
+    catch {
+    }
+    $staleForwarded = $false
+    try {
+        $lateFrame = Receive-WithTimeout $staleHostData $buffer 1500
+        if ($lateFrame.Result.MessageType -eq
+            [Net.WebSockets.WebSocketMessageType]::Binary) {
+            $staleForwarded = $true
+        }
+    }
+    catch [Threading.Tasks.TaskCanceledException] {
+    }
+    catch [OperationCanceledException] {
+    }
+    if ($staleForwarded) {
+        throw 'A socket that already left the room could still inject data.'
+    }
+    $staleClosed = Invoke-Control @{
+        action = 'close_room'
+        hostToken = $staleRoom.hostToken
+    }
+    if (-not $staleClosed.ok) {
+        throw "Stale-session room close failed: $($staleClosed.error)"
+    }
+
+    $expiredRoom = Invoke-Control @{
+        action = 'create_room'
+        protocol = 4
+        roomName = 'Expired Control'
+        nickname = 'Expired Host'
+        netId = '1'
+        maxPlayers = 2
+        modVersion = '1.4.0'
+        reconnectEnabled = $false
+    }
+    $expiredHostData = [Net.WebSockets.ClientWebSocket]::new()
+    $null = $expiredHostData.ConnectAsync(
+        [Uri]"ws://127.0.0.1:$Port/ws/data?token=$($expiredRoom.controlToken)",
+        [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+    $expiredNetId = [uint64]760000000000000104
+    $expiredJoin = Invoke-Control @{
+        action = 'join_room'
+        protocol = 4
+        roomId = $expiredRoom.roomId
+        nickname = 'Expired Client'
+        netId = $expiredNetId.ToString()
+        modVersion = '1.4.0'
+        reconnectEnabled = $false
+    }
+    if (-not $expiredJoin.ok) {
+        throw "Expiry-notification client join failed: $($expiredJoin.error)"
+    }
+    $expiredControl = [Net.WebSockets.ClientWebSocket]::new()
+    $null = $expiredControl.ConnectAsync(
+        [Uri]"ws://127.0.0.1:$Port/ws/control?token=$($expiredJoin.controlToken)",
+        [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+    $expiredClientData = [Net.WebSockets.ClientWebSocket]::new()
+    $null = $expiredClientData.ConnectAsync(
+        [Uri]"ws://127.0.0.1:$Port/ws/data?token=$($expiredJoin.controlToken)",
+        [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+    $null = Receive-Text $expiredClientData $buffer
+    $null = Receive-Text $expiredHostData $buffer
+    $null = $expiredClientData.CloseAsync(
+        [Net.WebSockets.WebSocketCloseStatus]::NormalClosure,
+        'simulate_disconnect',
+        [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+    $sawClientExpired = $false
+    for ($i = 0; $i -lt 12; $i++) {
+        try {
+            $expiredEvent = Receive-WithTimeout $expiredControl $buffer 1000
+            if ($expiredEvent.Result.MessageType -eq
+                [Net.WebSockets.WebSocketMessageType]::Close) {
+                try {
+                    $null = $expiredControl.CloseOutputAsync(
+                        [Net.WebSockets.WebSocketCloseStatus]::NormalClosure,
+                        'expired_ack',
+                        [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+                }
+                catch {
+                }
+                break
+            }
+            if ($expiredEvent.Result.MessageType -eq
+                    [Net.WebSockets.WebSocketMessageType]::Text -and
+                $expiredEvent.Text -match '"event"\s*:\s*"client_expired"' -and
+                $expiredEvent.Text -match $expiredNetId.ToString()) {
+                $sawClientExpired = $true
+                break
+            }
+        }
+        catch [Threading.Tasks.TaskCanceledException] {
+            break
+        }
+        catch [OperationCanceledException] {
+            break
+        }
+    }
+    if (-not $sawClientExpired) {
+        throw 'Expired client control was not notified before cleanup.'
+    }
+    $expiredClosed = Invoke-Control @{
+        action = 'close_room'
+        hostToken = $expiredRoom.hostToken
+    }
+    if (-not $expiredClosed.ok) {
+        throw "Expiry-notification room close failed: $($expiredClosed.error)"
+    }
+
     $multiRoom = Invoke-Control @{
         action = 'create_room'
         protocol = 4
@@ -731,9 +1216,17 @@ try {
         throw "Four-player room close failed: $($multiClosed.error)"
     }
 
-    Write-Output 'PASS: protocol-4 enforcement, request-size limits, HTTP control, duplicate NetId rejection, room-level reconnect negotiation, room discovery, saved slots, private rejoin credential rotation, four-player concurrent relay, stale-session isolation, host-expiry cleanup, started-room privacy, WebSocket control, control cleanup, and room close succeeded.'
+    $passMessage = 'PASS: protocol-4 enforcement, request-size limits, HTTP control, duplicate NetId rejection, room-level reconnect negotiation, room discovery, saved slots, private rejoin credential rotation, four-player concurrent relay, stale-session isolation'
+    if (-not $SkipIdleRetentionTest) {
+        $passMessage += ', connected-idle retention'
+    }
+    if (-not $SkipSlowPeerIsolationTest) {
+        $passMessage += ', slow-peer isolation'
+    }
+    $passMessage += ', post-leave stale-session rejection, expiry notification, host-expiry cleanup, started-room privacy, WebSocket control, control cleanup, and room close succeeded.'
+    Write-Output $passMessage
 } finally {
-    foreach ($activeSocket in @($control, $hostData, $clientData, $replacementData, $clientControl, $expiryControl, $expiryHostData)) {
+    foreach ($activeSocket in @($control, $hostData, $clientData, $replacementData, $clientControl, $expiryControl, $expiryHostData, $idleControl, $idleHostData, $idleClientData, $isolationControl, $isolationHostData, $healthyClientData, $staleControl, $staleHostData, $staleClientData, $expiredControl, $expiredHostData, $expiredClientData, $multiControl, $multiHostData, $multiReplacement) + $multiClients) {
         if (-not $activeSocket) {
             continue
         }
@@ -748,28 +1241,14 @@ try {
         }
         $activeSocket.Dispose()
     }
+    if ($stalledStream) {
+        $stalledStream.Dispose()
+    }
+    if ($stalledTcp) {
+        $stalledTcp.Dispose()
+    }
     if ($process -and -not $process.HasExited) {
         $process.Kill($true)
         $process.WaitForExit()
     }
 }
-    foreach ($activeSocket in $multiClients) {
-        if (-not $activeSocket) {
-            continue
-        }
-        try {
-            $activeSocket.Dispose()
-        }
-        catch {
-        }
-    }
-    foreach ($activeSocket in @($multiControl, $multiHostData, $multiReplacement)) {
-        if (-not $activeSocket) {
-            continue
-        }
-        try {
-            $activeSocket.Dispose()
-        }
-        catch {
-        }
-    }
