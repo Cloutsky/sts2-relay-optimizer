@@ -741,8 +741,24 @@ Update-SimpleCurrentVersionText `
     -Pattern ('(Steam 创意工坊终版：`)' + [regex]::Escape($oldClientVersion) + '(`)') `
     -Replacement ('${1}' + $newClientVersion + '${2}')
 Update-SimpleCurrentVersionText `
+    -Path (Join-Path $projectRoot 'README.md') `
+    -Pattern '(- 当前发布版本：`)[^`]+(`)' `
+    -Replacement ('${1}' + $newClientVersion + '${2}')
+Update-SimpleCurrentVersionText `
     -Path $changelogPath `
-    -Pattern '(Steam 创意工坊终版以本仓库 `releases/workshop-)[^/]+(`/)' `
+    -Pattern 'releases/workshop-\d+\.\d+\.\d+/' `
+    -Replacement ('releases/workshop-' + $newClientVersion + '/')
+Update-SimpleCurrentVersionText `
+    -Path (Join-Path $projectRoot 'docs\VERSIONING.md') `
+    -Pattern '(已发布基线为 Steam 创意工坊 `)[^`]+(`)' `
+    -Replacement ('${1}' + $newClientVersion + '${2}')
+Update-SimpleCurrentVersionText `
+    -Path (Join-Path $projectRoot 'docs\VERSIONING.md') `
+    -Pattern '(当前源码工作区版本为 `)[^`]+(`)' `
+    -Replacement ('${1}' + $newClientVersion + '${2}')
+Update-SimpleCurrentVersionText `
+    -Path (Join-Path $projectRoot 'docs\VERSIONING.md') `
+    -Pattern '(创意工坊发布包版本为 `)[^`]+(`)' `
     -Replacement ('${1}' + $newClientVersion + '${2}')
 Update-SimpleCurrentVersionText `
     -Path (Join-Path $projectRoot 'docs\VERSIONING.md') `
@@ -755,8 +771,24 @@ Update-SimpleCurrentVersionText `
 if ($serverChanged) {
     Update-SimpleCurrentVersionText `
         -Path (Join-Path $projectRoot 'README.md') `
+        -Pattern '(- 当前服务器版本：`)[^`]+(`)' `
+        -Replacement ('${1}' + $newServerVersion + '${2}')
+    Update-SimpleCurrentVersionText `
+        -Path (Join-Path $projectRoot 'README.md') `
         -Pattern '(GitHub 服务器发布版：`v)[^`]+(`)' `
         -Replacement ('${1}' + $newServerVersion + '${2}')
+    Update-SimpleCurrentVersionText `
+        -Path (Join-Path $projectRoot 'README.md') `
+        -Pattern ([regex]::Escape("server-v$oldServerVersion")) `
+        -Replacement ("server-v$newServerVersion")
+    Update-SimpleCurrentVersionText `
+        -Path (Join-Path $projectRoot 'README.md') `
+        -Pattern ([regex]::Escape("x64-$oldServerVersion.zip")) `
+        -Replacement ("x64-$newServerVersion.zip")
+    Update-SimpleCurrentVersionText `
+        -Path (Join-Path $projectRoot 'README.md') `
+        -Pattern ([regex]::Escape("releases/server-v$oldServerVersion")) `
+        -Replacement ("releases/server-v$newServerVersion")
     Update-SimpleCurrentVersionText `
         -Path (Join-Path $projectRoot 'docs\VERSIONING.md') `
         -Pattern '(\| 中转服务器 \| `)[^`]+(` \|) [^|]+\|' `
