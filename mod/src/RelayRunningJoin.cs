@@ -1,5 +1,6 @@
 using Godot;
 using HarmonyLib;
+using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Context;
 using MegaCrit.Sts2.Core.Multiplayer;
@@ -87,10 +88,12 @@ internal static class RelayRunningJoin
                 success = true,
                 checksum = restoredChecksum,
                 detail = string.Empty,
-                turnControlFingerprint =
-                    resumeMessage.turnControlFingerprint,
+                turnControlFingerprint = CombatManager.Instance.IsInProgress
+                    ? RelayTurnControlSnapshot.Fingerprint(
+                        RelayStateRestorer.CaptureTurnControl())
+                    : resumeMessage.turnControlFingerprint,
                 roomStateFingerprint =
-                    RelayStateRestorer.CaptureRoomState().fingerprint
+                    RelayStateRestorer.CaptureRestoredRoomFingerprint(resumeMessage.room)
             });
             readySent = true;
         }
@@ -126,6 +129,10 @@ internal static class RelayRunningJoin
         finally
         {
             resume?.Dispose();
+            if (!readySent && responseMessage.HasValue)
+            {
+                RelayRejoinPause.Reset();
+            }
             if (updateCancellation != null)
             {
                 updateCancellation.Cancel();
@@ -298,6 +305,10 @@ internal static class RelayRunningJoin
         }
 
         SerializableRun save = response.serializableRun;
+        if (resumeMessage.runStartTime != save.StartTime)
+        {
+            throw new InvalidDataException("原版存档与重连扩展快照来自不同对局。");
+        }
         if (save.Players.All(player => player.NetId != netService.NetId))
         {
             throw new InvalidOperationException(
@@ -324,6 +335,7 @@ internal static class RelayRunningJoin
         }
 
         bool? checksumWasEnabled = null;
+        RunLocationTargetedMessageBuffer? compatibilityBuffer = null;
         RelayRewardRestorer.Prepare(resumeMessage.rewards);
         RelayStateRestorer.PrepareRoom(resumeMessage.room);
         try
@@ -348,6 +360,7 @@ internal static class RelayRunningJoin
             {
                 RunManager.Instance.CombatStateSynchronizer.IsDisabled = false;
             }
+            compatibilityBuffer = RelayRejoinLocationCompatibility.Arm(runState.MapLocation);
             await RelayStateRestorer.RestoreRoomAfterLoadAsync();
             await RelayStateRestorer.WaitForExpectedTurnPhasesAsync(
                 response.combatState);
@@ -376,6 +389,11 @@ internal static class RelayRunningJoin
             RelayLog.Info(
                 $"已返回进行中的联机对局：玩家 {netService.NetId}，房间 {runState.CurrentRoom?.RoomType.ToString() ?? "Map"}。");
             return checksum;
+        }
+        catch
+        {
+            RelayRejoinLocationCompatibility.Disarm(compatibilityBuffer);
+            throw;
         }
         finally
         {

@@ -12,15 +12,15 @@
 
 ## 当前状态
 
-- 当前发布版本：`1.5.2`（选角开局与会话稳定性修复）
+- 当前发布版本：`1.5.3`（断线重连与会话稳定性修复）
 - 已验证游戏版本：`0.115.0`
-- 当前服务器版本：`1.5.1`（纯 HTTP/WebSocket 中继）
+- 当前服务器版本：`1.5.2`（纯 HTTP/WebSocket 中继）
 - DLL 内部客户端兼容版本：`1.4.0`
 - 中转协议版本：`4`
-- GitHub 服务器发布版：`v1.5.1`
+- GitHub 服务器发布版：`v1.5.2`
 - 最低游戏版本：`0.115.0`
 
-Steam 创意工坊只发布游戏模组，服务器程序需要从 GitHub Release 单独下载。`1.5.2` 是创意工坊发布包版本，DLL 内部仍以 `1.4.0` 作为房间兼容版本；这两个字段承担不同职责，不能为了“看起来一致”而强行统一。
+Steam 创意工坊发布游戏模组，服务器程序从 GitHub Release 单独下载。DLL 内部以 `1.4.0` 作为房间兼容版本。
 
 游戏仍处于抢先体验阶段。后续更新可能改变内部程序集并导致 Harmony 补丁失效；当前版本已针对 `0.115.0` 重新构建和验证。
 
@@ -30,9 +30,9 @@ Steam 创意工坊只发布游戏模组，服务器程序需要从 GitHub Releas
 
 准备一台拥有公网 IP 或域名的 Windows/Linux 服务器。服务器只需对外开放 HTTP/WebSocket 端口，默认 `39000/TCP`。
 
-- [Windows 服务器发布包](https://github.com/Cloutsky/sts2-relay-optimizer/releases/download/server-v1.5.1/sts2_relay_server-windows-x64-1.5.1.zip)
-- [Linux 服务器发布包](https://github.com/Cloutsky/sts2-relay-optimizer/releases/download/server-v1.5.1/sts2_relay_server-linux-x64-1.5.1.zip)
-- [仓库内服务器归档](releases/server-v1.5.1/)
+- [Windows 服务器发布包](https://github.com/Cloutsky/sts2-relay-optimizer/releases/download/server-v1.5.2/sts2_relay_server-windows-x64-1.5.2.zip)
+- [Linux 服务器发布包](https://github.com/Cloutsky/sts2-relay-optimizer/releases/download/server-v1.5.2/sts2_relay_server-linux-x64-1.5.2.zip)
+- [仓库内服务器归档](releases/server-v1.5.2/)
 
 完整部署步骤见[玩家与服务器部署指南](docs/USAGE.md)。
 
@@ -46,14 +46,14 @@ Steam 创意工坊只发布游戏模组，服务器程序需要从 GitHub Releas
 - 服务器端口
 - 联机昵称
 
-先点击“测试连接”。HTTP 控制面和 WebSocket 数据通道可用后，才适合继续创建或加入房间。
+先点击“测试连接”检查 HTTP 房间目录。实际创建或加入房间时还需建立 WebSocket 数据通道。
 
 ### 3. 开始联机
 
 1. 房主使用与玩家相同的服务器设置创建房间。
 2. 玩家打开原版的“加入”页面，从当前服务器返回的房间列表中选择房间。
 3. 房间等待、角色选择、存档读取和对局界面继续使用游戏原版流程。
-4. 短暂断网时，游戏会暂停并显示原版网络等待界面；网络恢复后继续。
+4. 意外断开后，启用且满足房间重连条件的客机可从私有入口尝试恢复进行中的对局。
 
 房主不需要公网 IP，也不需要做路由器端口映射；服务器必须能从公网访问。
 
@@ -61,8 +61,7 @@ Steam 创意工坊只发布游戏模组，服务器程序需要从 GitHub Releas
 
 - 使用自建 HTTP/WebSocket 服务器中转游戏流量，减少 P2P 路径不稳定带来的卡顿或掉线。
 - 只显示同一中转服务器上的可加入房间，便于固定群组使用。
-- 玩家短暂断网时暂停房间，而不是立即让整局失去响应。
-- 默认提供 30 秒重连宽限，超时后按原版逻辑移除断线玩家。
+- 为断开的房主连接和普通离线席位提供默认 30 秒的宽限。启用重连的客机席位使用独立的保留时长。
 - 当前版本以实验性功能支持在保留席位内重新启动客户端并恢复进行中的对局。
 - 保留原版建房、房间等待和局内界面。
 - 支持把原 Steam 多人存档中的玩家槽位迁移到中转联机流程。
@@ -88,22 +87,19 @@ Steam 创意工坊只发布游戏模组，服务器程序需要从 GitHub Releas
 
 - 游戏版本、模组版本、服务器版本
 - 使用的是 Windows 还是 Linux 服务器
-- “测试连接”的 HTTP/WebSocket 结果
+- “测试连接”的 HTTP 目录结果，以及实际建房或加入时的数据通道表现
 - `godot.log`、服务器控制台输出或 `mod-uploader.log` 的相关片段
 
 ## 文档
 
-- [项目总览与维护地图](docs/PROJECT.md)
+- [按功能与故障定位源码和测试](docs/PROJECT.md)
 - [更新记录](CHANGELOG.md)
 - [版本记录与维护规则](docs/VERSIONING.md)
 - [玩家与服务器部署指南](docs/USAGE.md)
-- [架构、协议与恢复机制](docs/ARCHITECTURE.md)
-- [1.4.1 稳定性修复计划与审计](docs/STABILITY-AUDIT-1.4.1.md)
-- [1.4.2 断线重连审计](docs/REJOIN-AUDIT-1.4.2.md)
+- [架构与联机生命周期](docs/ARCHITECTURE.md)
+- [已确认回归速查](docs/REGRESSIONS.md)
 - [界面语言与中文字体](docs/LOCALIZATION.md)
-- [1.4.4 发布前审计](docs/RELEASE-AUDIT-1.4.4.md)
-- [进行中对局恢复（实验性）](docs/REJOIN.md)
-- [中途恢复状态审计](docs/RECOVERY-STATE-AUDIT.md)
+- [恢复状态与约束（实验性）](docs/REJOIN.md)
 - [开发、测试与发布指南](docs/DEVELOPMENT.md)
 - [发布资产与校验值](releases/README.md)
 - [项目源码](https://github.com/Cloutsky/sts2-relay-optimizer)

@@ -1,238 +1,82 @@
 # 开发、测试与发布指南
 
-本文面向维护者，覆盖本地构建、补丁验证、服务器冒烟测试、版本同步和 Steam 创意工坊发布。
-
 ## 1. 开发环境
 
-需要：
+使用 PowerShell 7、可构建 `net9.0` 的 SDK 和 .NET 9 运行时。服务器套件还需要 ASP.NET Core 9 运行时。客户端套件需要已安装的游戏，以及其数据目录内的 `sts2.dll`、`GodotSharp.dll`、`0Harmony.dll` 和 `Steamworks.NET.dll`。向 `-GameRoot` 传游戏安装根目录。源码和产物范围见 [维护索引](PROJECT.md#按需阅读)。
 
-- Windows 开发机
-- .NET 9 SDK
-- PowerShell
-- 一份可正常加载模组的《杀戮尖塔 2》
-- 游戏数据目录中的 `sts2.dll`、`GodotSharp.dll`、`0Harmony.dll` 和 `Steamworks.NET.dll`
-- 发布创意工坊时需要 Steam 客户端和已登录账号
+## 2. 日常验证
 
-项目不提交游戏程序集、游戏资源、Steamworks 运行库和登录凭据。
-
-## 2. 目录结构
-
-```text
-mod/                   游戏模组源码
-server/                中转服务器源码
-tests/                 补丁探针与服务器冒烟测试
-scripts/               构建、安装和服务器启动脚本
-sts2_relay_optimizer.json
-docs/                  项目文档
-dist/                  构建产物，不提交源码仓库
-```
-
-`SERVER_VERSION` 独立记录 GitHub 服务器发布版本。模组与服务器分别通过 Steam
-创意工坊和 GitHub Release 分发，因此不能假设两边版本号必须相同。
-
-## 3. 构建
-
-在项目根目录执行：
+在仓库根目录执行。入口从当前工作树生成 Release 构建产物，然后使用新产物测试。
 
 ```powershell
-pwsh .\scripts\build.ps1 -GameRoot "E:\SteamLibrary\steamapps\common\Slay the Spire 2"
+pwsh -File tests/Verify.ps1
+pwsh -File tests/Verify.ps1 -Suite Client -GameRoot 'E:\SteamLibrary\steamapps\common\Slay the Spire 2'
+pwsh -File tests/Verify.ps1 -Suite All -Port 39231 -LogDirectory test-results/smoke-local
 ```
 
-脚本会：
+| 套件 | 覆盖范围 |
+| --- | --- |
+| `Server`（默认） | 编译服务端并启动回环服务器。Smoke 验证协议、房间与席位、私有目录和换票、控制换代、数据转发、四人并发、慢端隔离、静默保留、到期清理和发送任务清理。 |
+| `Client` | 编译模组并运行 Patch Probe。加载实际游戏程序集并检查 Harmony、私有字段、纯逻辑和部分适配器契约。输出的程序集版本可能与游戏发行版本不同。 |
+| `All` | 两套均执行。适合控制/数据格式或客户端与服务器交接变化。 |
 
-1. 编译模组并输出 `dist/sts2_relay_optimizer/`。
-2. 发布 Windows x64 自包含服务器。
-3. 发布 Linux x64 自包含服务器。
-4. 生成模组、Windows 服务器和 Linux 服务器压缩包。
+Smoke 默认使用空闲的 `39231`，用 `-Port` 并行跑不同端口。日志目录内保存 `server.stdout.log` 和 `server.stderr.log`，重复使用目录会覆盖这两个文件。失败时终端同时输出服务器日志末尾。测试自身的错误包含触发断言的脚本行。正常运行后关闭临时服务器并删除测试配置。
 
-只构建 Windows 服务器：
+## 3. 构建可分发包
+
+日常验证用上节入口。分发开发包时，从仓库根目录生成递增的四段快照：
 
 ```powershell
-pwsh .\scripts\build.ps1 `
-  -GameRoot "E:\SteamLibrary\steamapps\common\Slay the Spire 2" `
-  -SkipLinuxServer
+pwsh -File scripts/build.ps1 -Snapshot <当前版本.N> -GameRoot <游戏目录>
 ```
 
-构建输出到模组前，必须完全关闭游戏。安装构建产物：
+把占位符换成完整快照号与安装目录。输出在 `dist/beta-<快照号>/`，含模组及 Windows/Linux 自包含服务器；只需要 Windows 服务器包时可加 `-SkipLinuxServer`，模组仍会构建。用 `scripts/install-mod.ps1` 安装时先关闭游戏，并确认安装的是本轮 DLL。正式发布使用 [发布脚本](#6-一键提交与发布)。快照、发布版本和兼容号的职责见 [版本规则](VERSIONING.md)。
+
+## 4. 专项测试与调试
+
+### 4.1 针对指定 DLL 运行 Patch Probe
 
 ```powershell
-pwsh .\scripts\install-mod.ps1 `
-  -GameRoot "E:\SteamLibrary\steamapps\common\Slay the Spire 2"
+dotnet run --project tests/PatchProbe/PatchProbe.csproj -c Release -- <游戏数据目录> <模组DLL所在目录>
 ```
 
-也可以手动复制 `dist/sts2_relay_optimizer/` 到：
+游戏数据目录为安装目录下的 `data_sts2_windows_x86_64`。比较旧发行版与修复候选时分别提供 DLL 目录，关注对应断言。真实菜单、局内状态推进与恢复结果在实机中检查。
 
-```text
-<游戏目录>/mods/sts2_relay_optimizer/
-```
-
-### 3.1 开发快照版本
-
-为了避免多轮测试使用同名压缩包，每个可分发的开发构建都必须带第四位快照号：
-
-```text
-beta 1.2.0.1
-beta 1.2.0.2
-beta 1.2.0.3
-```
-
-- `VERSION`、游戏模组清单和正式发布记录继续使用三位版本 `1.2.0`。
-- 每次重新生成开发压缩包，即使源码没有变化，也递增快照号。
-- 压缩包命名为
-  `sts2_relay_optimizer-beta-1.2.0.<快照号>.zip`，不得覆盖已经交付的包。
-- 每轮测试记录快照号、构建时间、DLL SHA-256 和压缩包 SHA-256。
-- 快照号不改变 `CLIENT_VERSION`、`ProtocolVersion` 或正式版本兼容语义。
-- 交付给他人测试前，必须明确告知对方完整快照号；双方必须使用同一个快照。
-
-在构建脚本自动维护快照号之前，由执行构建的人手动递增并记录。正式发布时由
-`scripts/release-update.ps1` 使用三位正式版本，第四位不得进入 Steam 版本。
-
-## 4. 测试
-
-### 4.1 补丁探针
-
-补丁探针直接加载真实游戏程序集和发布 DLL，检查 Harmony 能否定位联网入口、强制结束回合同步、断线恢复、多人存档身份规范化和运行历史目标方法。
+### 4.2 针对指定服务器运行 Relay Smoke
 
 ```powershell
-dotnet run --project .\tests\PatchProbe\PatchProbe.csproj -- `
-  "E:\SteamLibrary\steamapps\common\Slay the Spire 2\data_sts2_windows_x86_64" `
-  ".\dist\sts2_relay_optimizer"
+pwsh -File tests/RelaySmoke.ps1 -Port 39231 -ServerExecutable <服务器exe> -CheckDataSessionCleanup -LogDirectory test-results/smoke-package
 ```
 
-预期输出应包含：
-
-```text
-PASS: mod assembly loaded against sts2 <version>; target methods patched=<count>; forced-end-turn=True; end-turn-state=True; running-join=True; rejoin-snapshot=True; run-lobby-rejoin=True; run-init=True; recovery-state-schema=True; recovery-runtime-schema=True; save-identity-patched=True; save-identity-schema=True; combat-card-id-schema=True; room-state-schema=True; resume-message=True
-```
-
-游戏更新后，如果目标方法未找到、补丁数量异常或运行时报错，不得直接发布。
-
-### 4.2 服务器协议冒烟测试
-
-先完成服务器构建，再运行：
-
-```powershell
-pwsh .\tests\RelaySmoke.ps1 -Port 39231
-```
-
-该测试会启动临时服务器，并验证：
-
-- 房间创建与目录发现
-- 存档槽位随房间返回
-- HTTP/WebSocket 控制与数据通道
-- 双向 WebSocket 游戏二进制帧转发
-- 强制结束回合和死亡自动结束回合均转为同步动作
-- 心跳丢失后的暂停
-- 心跳恢复后的解除暂停
-- 玩家 WebSocket 数据连接断开后的房主 peer 通知
-- 已关闭房间的客户端恢复请求被明确拒绝
-- 进行中房间只对有效重连凭证可见
-- 重连凭证轮换和活动会话替换
-- 旧协议服务器/客户端被明确拒绝
-- 房主关闭房间
-
-`RelaySmoke.ps1` 是协议级测试，不能替代两台真实游戏客户端的最终验收。
+省略 `-ServerExecutable` 时，优先使用现有的 Release DLL，其次使用 `dist/` 下的 Windows 可执行文件。修改过源码时使用 `Verify.ps1` 重建。单独排障可跳过空闲保留或慢端用例，报告时注明跳过项。若预期消息迟迟未到，常规 WebSocket 操作共享默认 180 秒测试期限，可用 `-WebSocketTimeoutSeconds` 调整；特定时序断言使用各自更短的等待。
 
 ### 4.3 自动化双实例重连回归
 
-该流程用于复现“战斗中掉线 → 重新加入 → 恢复后打出第一张牌”的完整路径。
-正常情况下由 Codex 自动完成，不需要维护者反复手动开局。
+有全局技能 `$sts2-relay-rejoin-test` 时，从其 `references/workflow.md` 进入，用 `new-dual-test-run.ps1` 隔离两套资料，按技能准备临时测试 DLL，再用启动、重启和日志断言脚本。该技能与脚本在仓库外。自动钩子仅用于隔离测试构建，测试后恢复生产 DLL，并用 `Verify.ps1 -Suite All` 检查。
 
-每次运行使用独立快照号，例如 `beta 1.2.0.12`，并遵守以下规则：
+没有技能时，仍可按同一场景复现：
 
-需要复测时，可以直接要求 Codex：“运行自动双实例重连回归，并复测恢复后第一张牌。”
-其他会话可直接调用全局技能 `$sts2-relay-rejoin-test`；该技能包含本流程、
-隔离目录脚本、日志断言和临时测试钩子的接入/移除说明。
+1. 准备两套独立用户目录和不同的 `ClientNetId`。保留实际模组列表。连接同一本机临时中转，错开 Steam 初始化。窗口模式方便同时查看日志。
+2. 让双方进入同一个真实地图坐标的战斗。终止客机进程，使用同一客机目录重启，从私有入口恢复。
+3. 对本次重连的两份详细日志运行下方断言。对照双方牌效和后续同步。
+4. 根据改动追加恢复中再次断线、回合推进、实际购买或领取等奖励/房间交互。记录游戏版本、DLL SHA-256、步骤和日志。
+5. 关闭测试进程，移除临时钩子和测试用的 `steam_appid.txt`（如有），保留用于复核的日志片段。
 
-1. 关闭所有游戏和测试服务器，重新构建并安装本轮 DLL。
-2. 在 `test-results/dual-<快照号>/` 下准备房主和客户端两套隔离用户目录。
-3. 两套目录使用不同 `ClientNetId`，连接本机临时中转服务器，例如
-   `127.0.0.1:39000`。
-4. 保留原始模组列表，不要为了测试随意禁用其他模组，否则可能触发第三方
-   模组的启动错误。
-5. 房主和客户端按间隔顺序启动，避免同一 Steam 账号同时初始化云存档。
-6. 测试配置会强制关闭游戏全屏，避免双实例遮挡桌面或干扰自动化。
-
-测试构建允许使用仅在环境变量开启时生效的临时自动化钩子：
-
-- 让 `fastmp host_standard` 走中转房主流程。
-- 自动选择角色、准备并开始对局。
-- 客户端进入首个稳定地图后通知房主。
-- 房主和客户端写入同一个真实地图节点，再通过网络动作进入普通战斗。
-- 客户端重连成功后自动调用原生 `PlayCardAction` 打出第一张手牌。
-
-这些钩子只用于开发构建，必须在发布前删除，不得进入 Steam 或服务器发布包。
-
-标准回归步骤：
-
-1. 启动本机中转服务器、房主和客户端。
-2. 确认双方进入同一场战斗，且房主与客户端的回合、手牌、敌人和 Checksum
-   一致。
-3. 直接结束客户端进程，模拟崩溃或断网。
-4. 使用同一隔离用户目录重启客户端。
-5. 确认客户端通过私有重连席位重新加入，并完成 `Restore`。
-6. 恢复成功后自动打出第一张手牌，检查动作编号、目标、卡牌效果和
-   Checksum 均未分叉。
-
-发布前双实例回归还应覆盖以下顺序：
-
-1. 房主出牌并准备，客机断线；客机重连后出牌并准备，进入下一回合。
-2. 客机先断线；房主出牌并准备；客机重连后看到离线变化，再出牌并准备。
-3. 客机先出牌并准备后断线；房主出牌并准备，客机未重连时也必须推进到下一回合；客机随后重连并看到新回合。
-4. 客机出牌并准备后断线；房主击杀怪物并进入战斗奖励界面；客机重连后必须恢复相同奖励项、能量和 Checksum。
-5. 普通商店断线重连后，库存、价格、折扣和购买状态必须一致。
-6. 休整点断线重连后，每名玩家剩余选项和完成状态必须一致。
-7. 宝箱断线重连后，遗物候选、投票、轮次和开启状态必须一致。
-8. 事件初始页断线重连后，事件 ID、选项、说明和投票必须一致。
-
-日志必须确认出现：
-
-```text
-重连快照
-恢复战斗卡牌编号
-恢复结束回合状态
-已恢复并通过对局校验
-NetPlayCardAction (NetCombatCard ...
+```powershell
+pwsh -File tests/Assert-RejoinFirstCard.ps1 -HostLog <房主日志> -ClientLog <客机日志>
 ```
 
-同一轮日志不得出现：
+断言基于游戏 `0.115.0` 的详细日志。提供同一次重连的两端日志，保留到第一个出牌动作结束后。脚本从最后一次恢复确认开始，检查双方的卡牌编号、目标和实际出牌日志，拒绝被取消的动作，并比较动作后 Checksum 序号、查找状态分叉信号。序号用于关联对应动作，实际 Checksum 由游戏比较。游戏更新后如日志格式改变，先核对原版日志再更新断言。
 
-```text
-State divergence
-Could not map ID
-must be added to a CombatState
-turn loop died
-```
+### 4.4 发布前实机验收
 
-测试结束后必须：
+用两台设备、同版本模组和服务器验证建房、加入、选角开局、双方进入对局并执行首个动作。分别验证主动退出、数据连接掉线及超时、多人存档加载、局内恢复和恢复后的首张牌。记录此次测试的网络拓扑、房间开关与结果。本机同账号双实例、回环协议测试和两台真实设备的结果分别记录。
 
-1. 关闭房主、客户端和临时服务器。
-2. 删除临时 `steam_appid.txt`。
-3. 删除所有临时自动化钩子。
-4. 重新构建、安装模组，并运行补丁探针和服务器冒烟测试。
-5. 记录本轮快照号、最终 DLL SHA-256、成功日志目录和失败日志目录。
-6. 只保留关键成功/失败日志，其余隔离用户目录及时清理。
+### 日志定位
 
-自动化双实例测试能覆盖真实游戏对象、网络消息、恢复和首个动作，但仍不能替代
-不同 Steam 账号、不同机器和公网服务器上的最终发布验收。
-
-### 4.4 必做人工验收
-
-每次发布前至少完成：
-
-1. 两台电脑安装相同游戏和模组版本。
-2. 两台电脑连接同一服务器，并确认 HTTP/WebSocket 测试成功。
-3. 房主创建房间，另一名玩家从服务器列表加入。
-4. 开始一局，短暂断开其中一名玩家网络 3-10 秒。
-5. 确认所有端出现原版等待界面，恢复网络后继续。
-6. 房主主动退出，确认房间立即从加入列表消失。
-7. 使用多人存档重新加入，确认槽位映射符合预期。
-8. 在战斗中强制关闭一名玩家客户端，重新启动后从私有恢复入口回到原对局。
-9. 确认恢复后的手牌、牌堆顺序、生命、能力、RNG 和 Checksum 与房主一致。
-10. 恢复后立即打出一张牌，确认房主可以解析对应 `NetCombatCard` 且 Checksum
-    继续一致。
-
-只在真实双端测试完成后，才能把自动测试结果表述为“完整联机通过”。
+- **出现黑屏或卡加入**时，收集房主和客机同一时间段的 `godot.log` 及服务器输出。从建房/加入、数据连接、客机握手、`set_started` 到原版首个同步动作逐段确认。用服务器短房间 ID 与客机 `NetId` 对齐事件。
+- **恢复被拒绝或一直等**时，先找「拒绝中途恢复」「重连快照」「中途恢复校验失败」「数据连接在恢复完成前结束」「中途恢复超时」。房主的校验失败日志含 Run 开始时间、Ready 结果、Checksum、双方房间指纹和回合指纹的匹配结果，便于定位应阅读的恢复模块。发报告时附游戏版本、模组 DLL SHA-256、服务器版本和故障时间，去除凭证与隐私信息。
+- **低成本后续改进**优先沿现有日志通道实现：在数据连接换代与定向断开处记录短房间 ID、`NetId` 和非授权用的 `connectionId`；在控制断线首个原因及续接最终结果处按状态变化记录；在队列超限处汇总消息条数与字节数。逐消息日志会增加带宽与读取成本，连接生命周期事件已足够定位这些故障。
 
 ## 5. 版本管理
 
@@ -259,7 +103,7 @@ turn loop died
 - 修改客户端与服务器线格式时，同步更新 `ProtocolVersion`。
 - 发生协议或兼容变化、需要两端联合更新时，客户端与服务器二进制必须来自同一轮验证过的构建；普通单端发布可保留已验证的另一端版本。
 - 创意工坊模组、GitHub 服务器附件和页面文字按本次受影响的渠道同步更新。
-- 当前发布基线是客户端和服务器 `1.5.0`；各组件仍可能因独立发布而不同号，实际值以根目录版本文件、源码常量和发布记录为准。
+- 各组件独立发布，当前值以根目录版本文件、源码常量和发布记录为准。
 - 每次发布在 `CHANGELOG.md` 追加记录，并在 `releases/` 保存实际发布的不可变副本。
 
 ## 6. 一键提交与发布
@@ -292,6 +136,10 @@ pwsh -NoProfile -File .\scripts\release-update.ps1 `
   -Summary "计划中的修复" `
   -DryRun
 ```
+
+发布计划列出提交文件、新建的发布归档目录和排除的工作区改动。需要随发布提交测试或
+维护文档时，用 `-IncludeFiles` 指定相对仓库根目录的文件。脚本生成的更新说明等文件
+如果已有待提交编辑，计划会列出冲突，待把相应文件加入计划或移开现有编辑后再正式执行。
 
 GitHub 发布优先使用 `GH_TOKEN`/`GITHUB_TOKEN`，否则读取 Git Credential
 Manager 中已有的 GitHub 凭据。创建 Release 时会先上传为草稿，全部附件成功后

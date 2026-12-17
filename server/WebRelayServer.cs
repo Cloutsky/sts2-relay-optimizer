@@ -1,11 +1,9 @@
 using System.Buffers.Binary;
-using System.Collections.Concurrent;
 using System.Net.WebSockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using System.Threading.Channels;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
@@ -15,12 +13,13 @@ using Microsoft.Extensions.Logging;
 
 namespace Sts2RelayServer;
 
-internal sealed class WebRelayServer
+internal sealed partial class WebRelayServer
 {
     private const int ProtocolVersion = 4;
     private const int MaxControlMessageBytes = 1024 * 1024;
     private const int MaxDataMessageBytes = 64 * 1024 * 1024;
-    private const int MaxQueuedMessages = 4096;
+    private const int ClientFrameHeaderBytes = 5;
+    private const int HostFrameHeaderBytes = sizeof(ulong) + ClientFrameHeaderBytes;
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
@@ -36,7 +35,7 @@ internal sealed class WebRelayServer
         public required string ModVersion { get; init; }
         public required List<SavedSlot> SavedSlots { get; init; }
         public required bool HostReconnectEnabled { get; init; }
-        public DateTime HostLastSeen { get; set; } = DateTime.UtcNow;
+        public DateTime HostOfflineSince { get; set; } = DateTime.UtcNow;
         public ControlSession? HostControl { get; set; }
         public DataSession? HostData { get; set; }
         public bool Started { get; set; }
@@ -48,6 +47,7 @@ internal sealed class WebRelayServer
     }
 
     private sealed record SavedSlot(ulong NetId, string Name, string Character, bool IsHost);
+    private sealed record JoinAttempt(Guid Id, string PreviousRejoinToken, DateTime ExpiresAt);
 
     private sealed class ClientState
     {
@@ -57,260 +57,10 @@ internal sealed class WebRelayServer
         public required string ClientToken { get; init; }
         public required string RejoinToken { get; init; }
         public required bool ReconnectEnabled { get; init; }
-        public DateTime LastSeen { get; set; } = DateTime.UtcNow;
+        public JoinAttempt? PendingJoin { get; set; }
+        public DateTime OfflineSince { get; set; } = DateTime.UtcNow;
         public ControlSession? Control { get; set; }
         public DataSession? Data { get; set; }
-    }
-
-    private sealed class ControlSession : IAsyncDisposable
-    {
-        private readonly SemaphoreSlim _sendLock = new(1, 1);
-        public required string Token { get; init; }
-        public required string Role { get; init; }
-        public required string RoomId { get; init; }
-        public uint ClientId { get; init; }
-        public WebSocket? Socket { get; set; }
-
-        public async Task SendAsync(JsonNode node, CancellationToken cancellationToken)
-        {
-            WebSocket? socket = Socket;
-            if (socket == null || socket.State != WebSocketState.Open)
-            {
-                return;
-            }
-            byte[] bytes = Encoding.UTF8.GetBytes(node.ToJsonString(JsonOptions));
-            await _sendLock.WaitAsync(cancellationToken);
-            try
-            {
-                await socket.SendAsync(
-                    bytes.AsMemory(),
-                    WebSocketMessageType.Text,
-                    endOfMessage: true,
-                    cancellationToken)
-                    .AsTask()
-                    .WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
-            }
-            catch
-            {
-                socket.Abort();
-                throw;
-            }
-            finally
-            {
-                _sendLock.Release();
-            }
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            _sendLock.Dispose();
-            if (Socket != null)
-            {
-                try
-                {
-                    if (Socket.State == WebSocketState.Open)
-                    {
-                        using CancellationTokenSource closeTimeout =
-                            new(TimeSpan.FromSeconds(2));
-                        await Socket.CloseAsync(
-                            WebSocketCloseStatus.NormalClosure,
-                            "server_closed",
-                            closeTimeout.Token);
-                    }
-                }
-                catch
-                {
-                }
-                Socket.Dispose();
-            }
-        }
-    }
-
-    private sealed class DataSession : IAsyncDisposable
-    {
-        private readonly Channel<OutboundMessage> _sendQueue =
-            Channel.CreateBounded<OutboundMessage>(new BoundedChannelOptions(
-                MaxQueuedMessages)
-            {
-                SingleReader = true,
-                SingleWriter = false,
-                AllowSynchronousContinuations = false,
-                FullMode = BoundedChannelFullMode.Wait
-            });
-        private readonly CancellationTokenSource _cts = new();
-        private Task? _sendTask;
-        public required string Token { get; init; }
-        public required string Role { get; init; }
-        public required string RoomId { get; init; }
-        public required uint ClientId { get; init; }
-        public required ulong NetId { get; init; }
-        public WebSocket? Socket { get; set; }
-
-        public void Start()
-        {
-            _sendTask = Task.Run(() => SendLoopAsync(_cts.Token));
-        }
-
-        public Task<bool> SendJsonAsync(
-            JsonNode node,
-            CancellationToken cancellationToken)
-        {
-            byte[] bytes = Encoding.UTF8.GetBytes(node.ToJsonString(JsonOptions));
-            return EnqueueSend(
-                bytes,
-                WebSocketMessageType.Text,
-                cancellationToken);
-        }
-
-        public Task<bool> SendBinaryAsync(
-            byte[] bytes,
-            CancellationToken cancellationToken)
-        {
-            return EnqueueSend(
-                bytes,
-                WebSocketMessageType.Binary,
-                cancellationToken);
-        }
-
-        private async Task<bool> EnqueueSend(
-            byte[] bytes,
-            WebSocketMessageType type,
-            CancellationToken cancellationToken)
-        {
-            WebSocket? socket = Socket;
-            if (socket == null || socket.State != WebSocketState.Open)
-            {
-                return false;
-            }
-            TaskCompletionSource<bool> completion = new(
-                TaskCreationOptions.RunContinuationsAsynchronously);
-            if (!_sendQueue.Writer.TryWrite(new OutboundMessage(
-                    bytes,
-                    type,
-                    completion)))
-            {
-                Socket?.Abort();
-                _cts.Cancel();
-                return false;
-            }
-            try
-            {
-                bool sent = await completion.Task.WaitAsync(
-                    TimeSpan.FromSeconds(10),
-                    cancellationToken);
-                if (!sent)
-                {
-                    Socket?.Abort();
-                    _cts.Cancel();
-                }
-                return sent;
-            }
-            catch (OperationCanceledException)
-                when (cancellationToken.IsCancellationRequested)
-            {
-                return false;
-            }
-            catch
-            {
-                Socket?.Abort();
-                _cts.Cancel();
-                return false;
-            }
-        }
-
-        private async Task SendLoopAsync(CancellationToken cancellationToken)
-        {
-            try
-            {
-                await foreach (OutboundMessage message in
-                               _sendQueue.Reader.ReadAllAsync(cancellationToken))
-                {
-                    WebSocket? socket = Socket;
-                    if (socket == null || socket.State != WebSocketState.Open)
-                    {
-                        message.Completion.TrySetResult(false);
-                        break;
-                    }
-                    try
-                    {
-                        await socket.SendAsync(
-                            message.Bytes.AsMemory(),
-                            message.Type,
-                            endOfMessage: true,
-                            cancellationToken);
-                        message.Completion.TrySetResult(true);
-                    }
-                    catch
-                    {
-                        message.Completion.TrySetResult(false);
-                        _cts.Cancel();
-                        try
-                        {
-                            socket.Abort();
-                        }
-                        catch
-                        {
-                        }
-                        break;
-                    }
-                }
-            }
-            catch (OperationCanceledException)
-            {
-            }
-            finally
-            {
-                _sendQueue.Writer.TryComplete();
-                while (_sendQueue.Reader.TryRead(out OutboundMessage pending))
-                {
-                    pending.Completion.TrySetResult(false);
-                }
-            }
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            _cts.Cancel();
-            _sendQueue.Writer.TryComplete();
-            if (_sendTask != null)
-            {
-                try
-                {
-                    await _sendTask;
-                }
-                catch
-                {
-                }
-            }
-            WebSocket? socket = Socket;
-            Socket = null;
-            if (socket == null)
-            {
-                return;
-            }
-            try
-            {
-                if (socket.State == WebSocketState.Open)
-                {
-                    using CancellationTokenSource closeTimeout =
-                        new(TimeSpan.FromSeconds(2));
-                    await socket.CloseAsync(
-                        WebSocketCloseStatus.NormalClosure,
-                        "server_closed",
-                        closeTimeout.Token);
-                }
-            }
-            catch
-            {
-            }
-            socket.Dispose();
-            _cts.Dispose();
-        }
-
-        private readonly record struct OutboundMessage(
-            byte[] Bytes,
-            WebSocketMessageType Type,
-            TaskCompletionSource<bool> Completion);
     }
 
     private readonly ServerConfigData _config;
@@ -485,7 +235,7 @@ internal sealed class WebRelayServer
         string action = ReadString(request, "action");
         return action switch
         {
-            "list_rooms" => ListRooms(),
+            "list_rooms" => ListRooms(request),
             "create_room" => await CreateRoomAsync(request, cancellationToken),
             "join_room" => JoinRoom(request),
             "resume_host" => ResumeHost(request),
@@ -523,8 +273,17 @@ internal sealed class WebRelayServer
             return;
         }
 
-        using WebSocket socket = await context.WebSockets.AcceptWebSocketAsync();
-        control.Socket = socket;
+        WebSocket socket = await context.WebSockets.AcceptWebSocketAsync();
+        lock (_gate)
+        {
+            if (!_controls.TryGetValue(token, out ControlSession? current) ||
+                !ReferenceEquals(current, control) || control.Socket != null)
+            {
+                socket.Dispose();
+                return;
+            }
+            control.Socket = socket;
+        }
         Log($"控制通道已连接：角色 {control.Role}，房间 {ShortRoomId(control.RoomId)}，玩家 {control.ClientId}。");
         try
         {
@@ -538,7 +297,6 @@ internal sealed class WebRelayServer
                         _cts.Token);
                 if (type == WebSocketMessageType.Close)
                 {
-                    await AcknowledgeWebSocketCloseAsync(socket);
                     break;
                 }
                 if (type != WebSocketMessageType.Text)
@@ -549,10 +307,7 @@ internal sealed class WebRelayServer
                 {
                     if (JsonNode.Parse(payload) is JsonObject request)
                     {
-                        JsonObject response = await HandleWebSocketControlAsync(
-                            control,
-                            request,
-                            _cts.Token);
+                        JsonObject response = await HandleWebSocketControlAsync(request);
                         await control.SendAsync(response, _cts.Token);
                     }
                 }
@@ -573,24 +328,17 @@ internal sealed class WebRelayServer
         }
         finally
         {
-            if (ReferenceEquals(control.Socket, socket))
-            {
-                control.Socket = null;
-            }
+            await control.CloseSocketAsync(socket);
             Log($"控制通道已断开：角色 {control.Role}，房间 {ShortRoomId(control.RoomId)}，玩家 {control.ClientId}。");
         }
     }
 
-    private async Task<JsonObject> HandleWebSocketControlAsync(
-        ControlSession control,
-        JsonObject request,
-        CancellationToken cancellationToken)
+    private async Task<JsonObject> HandleWebSocketControlAsync(JsonObject request)
     {
         string action = ReadString(request, "action");
         if (action == "set_started")
         {
-            SetStarted(request);
-            await SendRosterAsync(control.RoomId, cancellationToken);
+            return SetStarted(request);
         }
         else if (action == "leave_room" || action == "close_room")
         {
@@ -642,8 +390,8 @@ internal sealed class WebRelayServer
             return;
         }
 
-        using WebSocket socket = await context.WebSockets.AcceptWebSocketAsync();
-        DataSession session = new()
+        WebSocket socket = await context.WebSockets.AcceptWebSocketAsync();
+        await using DataSession session = new()
         {
             Token = token,
             Role = control.Role,
@@ -652,23 +400,47 @@ internal sealed class WebRelayServer
             NetId = client?.NetId ?? 1,
             Socket = socket
         };
-        session.Start();
         DataSession? replaced = null;
+        Task? hostRoster = null;
+        Task<bool>? hostNotified = null;
         lock (_gate)
         {
+            DateTime now = DateTime.UtcNow;
+            if (!_controls.TryGetValue(token, out ControlSession? currentControl) ||
+                !ReferenceEquals(currentControl, control) ||
+                !_roomsById.TryGetValue(room.RoomId, out Room? currentRoom) ||
+                !ReferenceEquals(currentRoom, room) ||
+                (client == null
+                    ? !HostReservationActive(room, now)
+                    : !room.Clients.Contains(client) || !ClientReservationActive(room, client, now)))
+            {
+                return;
+            }
+            session.Start();
             _dataSessions.TryGetValue(token, out replaced);
-            _dataSessions[token] = session;
             if (control.Role == "host")
             {
                 replaced ??= room.HostData;
                 room.HostData = session;
-                room.HostLastSeen = DateTime.UtcNow;
             }
             else if (client != null)
             {
                 replaced ??= client.Data;
                 client.Data = session;
-                client.LastSeen = DateTime.UtcNow;
+                client.PendingJoin = null;
+            }
+            if (replaced != null)
+            {
+                _dataSessions.Remove(replaced.Token);
+            }
+            _dataSessions[token] = session;
+            if (client == null)
+            {
+                hostRoster = QueueHostDataRosterLocked(room, _cts.Token);
+            }
+            else
+            {
+                hostNotified = QueueHostPeerEventLocked(room, "peer_connected", client, _cts.Token);
             }
         }
         Log($"数据通道已连接：角色 {session.Role}，房间 {ShortRoomId(session.RoomId)}，玩家 {session.NetId}。");
@@ -677,27 +449,24 @@ internal sealed class WebRelayServer
             _ = replaced.DisposeAsync();
         }
 
-        if (control.Role == "host")
-        {
-            await SendHostDataRosterAsync(room, session, _cts.Token);
-        }
-        else if (client != null)
-        {
-            await NotifyHostPeerAsync(
-                room,
-                "peer_connected",
-                client.NetId,
-                client.Name,
-                _cts.Token);
-            await session.SendJsonAsync(new JsonObject
-            {
-                ["event"] = "data_ready",
-                ["hostNetId"] = "1"
-            }, _cts.Token);
-        }
-
         try
         {
+            if (hostRoster != null)
+            {
+                await hostRoster;
+            }
+            if (hostNotified != null)
+            {
+                if (!await hostNotified || !await session.SendJsonAsync(new JsonObject
+                {
+                    ["event"] = "data_ready",
+                    ["hostNetId"] = "1"
+                }, _cts.Token))
+                {
+                    return;
+                }
+            }
+
             while (!_cts.IsCancellationRequested && socket.State == WebSocketState.Open)
             {
                 (WebSocketMessageType type, byte[] payload) =
@@ -707,7 +476,6 @@ internal sealed class WebRelayServer
                         _cts.Token);
                 if (type == WebSocketMessageType.Close)
                 {
-                    await AcknowledgeWebSocketCloseAsync(socket);
                     break;
                 }
                 if (type == WebSocketMessageType.Binary)
@@ -728,15 +496,11 @@ internal sealed class WebRelayServer
                         // the whole room down with it.
                         Log($"转发失败：角色 {session.Role}，房间 {ShortRoomId(session.RoomId)}，玩家 {session.NetId}，{error.Message}");
                     }
-                    if (control.Role == "client" && client != null)
-                    {
-                        client.LastSeen = DateTime.UtcNow;
-                    }
                 }
                 else if (type == WebSocketMessageType.Text &&
                          control.Role == "host")
                 {
-                    await HandleHostDataEventAsync(room, payload, _cts.Token);
+                    await HandleHostDataEventAsync(room, session, payload);
                 }
             }
         }
@@ -751,6 +515,7 @@ internal sealed class WebRelayServer
         {
             bool notifyClientDisconnected = false;
             bool hostDisconnected = false;
+            Task peerDisconnected = Task.CompletedTask;
             lock (_gate)
             {
                 if (_dataSessions.TryGetValue(token, out DataSession? current) &&
@@ -761,6 +526,7 @@ internal sealed class WebRelayServer
                 if (control.Role == "host" && ReferenceEquals(room.HostData, session))
                 {
                     room.HostData = null;
+                    room.HostOfflineSince = DateTime.UtcNow;
                     hostDisconnected = true;
                 }
                 if (client != null)
@@ -772,26 +538,24 @@ internal sealed class WebRelayServer
                         ReferenceEquals(currentClient.Data, session))
                     {
                         currentClient.Data = null;
-                        currentClient.LastSeen = DateTime.UtcNow;
+                        currentClient.OfflineSince = DateTime.UtcNow;
                         client = currentClient;
                         notifyClientDisconnected = true;
                         if (!room.ReconnectEnabled)
                         {
-                            currentClient.LastSeen = currentClient.LastSeen
+                            currentClient.OfflineSince = currentClient.OfflineSince
                                 .AddSeconds(-_config.GraceSeconds - 1);
                         }
+                        peerDisconnected = QueueHostPeerEventLocked(
+                            room, "peer_disconnected", currentClient, CancellationToken.None);
                     }
                 }
             }
+            await session.DisposeAsync();
             if (notifyClientDisconnected && client != null)
             {
                 Log($"数据通道已断开：角色 client，房间 {ShortRoomId(session.RoomId)}，玩家 {session.NetId}。");
-                await NotifyHostPeerAsync(
-                    room,
-                    "peer_disconnected",
-                    client.NetId,
-                    client.Name,
-                    CancellationToken.None);
+                await peerDisconnected;
             }
             else if (client != null)
             {
@@ -806,6 +570,11 @@ internal sealed class WebRelayServer
 
     private void RouteData(DataSession sender, byte[] payload)
     {
+        bool fromClient = sender.Role == "client";
+        if (payload.Length < (fromClient ? ClientFrameHeaderBytes : HostFrameHeaderBytes))
+        {
+            return;
+        }
         Room? room;
         lock (_gate)
         {
@@ -816,39 +585,27 @@ internal sealed class WebRelayServer
             return;
         }
 
-        if (sender.Role == "client")
+        if (fromClient)
         {
-            DataSession? host;
+            byte[] forwarded = new byte[sizeof(ulong) + payload.Length];
+            BinaryPrimitives.WriteUInt64BigEndian(forwarded, sender.NetId);
+            Buffer.BlockCopy(payload, 0, forwarded, sizeof(ulong), payload.Length);
             lock (_gate)
             {
-                ClientState? activeClient = room.Clients.FirstOrDefault(
-                    client =>
-                        client.NetId == sender.NetId &&
-                        ReferenceEquals(client.Data, sender));
-                if (activeClient == null)
+                if (!_roomsById.TryGetValue(sender.RoomId, out Room? currentRoom) ||
+                    !ReferenceEquals(currentRoom, room) ||
+                    room.HostData is not { } host ||
+                    !room.Clients.Any(client => ReferenceEquals(client.Data, sender)))
                 {
                     return;
                 }
-                host = room.HostData;
+                // The destination channel is populated synchronously. Queue the
+                // frame under the same lock as peer replacement notifications.
+                _ = ForwardToHostAsync(room, sender.NetId, host, forwarded);
             }
-            if (host == null)
-            {
-                return;
-            }
-            byte[] forwarded = new byte[8 + payload.Length];
-            BinaryPrimitives.WriteUInt64BigEndian(forwarded, sender.NetId);
-            Buffer.BlockCopy(payload, 0, forwarded, 8, payload.Length);
-            // EnqueueSend writes to the channel before its first incomplete
-            // await, so consecutive frames keep per-sender order without
-            // blocking this receive loop on another peer's network speed.
-            _ = ForwardToHostAsync(room, sender.NetId, host, forwarded);
             return;
         }
 
-        if (payload.Length < 8)
-        {
-            return;
-        }
         ulong targetNetId = BinaryPrimitives.ReadUInt64BigEndian(payload);
         DataSession? targetSession;
         lock (_gate)
@@ -857,7 +614,6 @@ internal sealed class WebRelayServer
             {
                 return;
             }
-            room.HostLastSeen = DateTime.UtcNow;
             ClientState? target = room.Clients.FirstOrDefault(client =>
                 client.NetId == targetNetId && client.Data != null);
             targetSession = target?.Data;
@@ -923,8 +679,8 @@ internal sealed class WebRelayServer
 
     private async Task HandleHostDataEventAsync(
         Room room,
-        byte[] payload,
-        CancellationToken cancellationToken)
+        DataSession host,
+        byte[] payload)
     {
         using JsonDocument document = JsonDocument.Parse(payload);
         JsonElement root = document.RootElement;
@@ -936,58 +692,75 @@ internal sealed class WebRelayServer
                     : null,
                 out ulong netId))
         {
-            ClientState? client;
+            Guid? expectedConnection = null;
+            if (root.TryGetProperty("connectionId", out JsonElement connectionId))
+            {
+                if (connectionId.ValueKind != JsonValueKind.String ||
+                    !connectionId.TryGetGuid(out Guid parsedConnection))
+                {
+                    return;
+                }
+                expectedConnection = parsedConnection;
+            }
+            DataSession? target;
             lock (_gate)
             {
-                client = room.Clients.FirstOrDefault(candidate =>
-                    candidate.NetId == netId);
+                if (!_roomsById.TryGetValue(room.RoomId, out Room? currentRoom) ||
+                    !ReferenceEquals(currentRoom, room) ||
+                    !ReferenceEquals(room.HostData, host))
+                {
+                    return;
+                }
+                target = room.Clients.FirstOrDefault(candidate =>
+                    candidate.NetId == netId)?.Data;
+                if (expectedConnection.HasValue && target?.ConnectionId != expectedConnection)
+                {
+                    return;
+                }
             }
-            if (client?.Data != null)
+            if (target != null)
             {
-                await client.Data.DisposeAsync();
+                await target.DisposeAsync();
             }
         }
     }
 
-    private async Task SendHostDataRosterAsync(
+    private static Task QueueHostDataRosterLocked(
         Room room,
-        DataSession host,
         CancellationToken cancellationToken)
     {
-        List<ClientState> clients;
-        lock (_gate)
+        List<Task<bool>> sends = new();
+        foreach (ClientState client in room.Clients.Where(client => client.Data != null))
         {
-            clients = room.Clients.Where(client => client.Data != null).ToList();
+            sends.Add(QueueHostPeerEventLocked(room, "peer_connected", client, cancellationToken));
         }
-        foreach (ClientState client in clients)
-        {
-            await host.SendJsonAsync(new JsonObject
-            {
-                ["event"] = "peer_connected",
-                ["netId"] = client.NetId.ToString(),
-                ["name"] = client.Name
-            }, cancellationToken);
-        }
+        return Task.WhenAll(sends);
     }
 
-    private async Task NotifyHostPeerAsync(
+    private static Task<bool> QueueHostPeerEventLocked(
         Room room,
         string eventName,
-        ulong netId,
-        string name,
+        ClientState client,
         CancellationToken cancellationToken)
     {
         DataSession? host = room.HostData;
         if (host == null)
         {
-            return;
+            return Task.FromResult(false);
         }
-        await host.SendJsonAsync(new JsonObject
+        // The queue write happens before SendJsonAsync returns. Keep peer event
+        // order consistent with seat changes committed under the room lock.
+        JsonObject message = new()
         {
             ["event"] = eventName,
-            ["netId"] = netId.ToString(),
-            ["name"] = name
-        }, cancellationToken);
+            ["netId"] = client.NetId.ToString(),
+            ["name"] = client.Name
+        };
+        if (eventName == "peer_connected" && client.Data is { } data)
+        {
+            message["connectionId"] = data.ConnectionId.ToString("D");
+        }
+        return host.SendJsonAsync(message, cancellationToken);
     }
 
     private async Task NotifyExpiredControlAsync(
@@ -1013,20 +786,92 @@ internal sealed class WebRelayServer
         }
     }
 
-    private JsonObject ListRooms()
+    private JsonObject ListRooms(JsonObject request)
     {
         lock (_gate)
         {
+            DateTime now = DateTime.UtcNow;
+            JsonArray rooms = new();
+            foreach (Room room in _roomsById.Values)
+            {
+                ClientState? authorizedRejoin = FindAuthorizedRejoinClient(
+                    room,
+                    request,
+                    now);
+                bool rejoinable =
+                    room.HostData != null &&
+                    room.ReconnectEnabled &&
+                    authorizedRejoin != null;
+                if (room.Started && !rejoinable)
+                {
+                    continue;
+                }
+                rooms.Add(BuildRoomSummary(room, rejoinable));
+            }
             return new JsonObject
             {
                 ["ok"] = true,
                 ["action"] = "list_rooms",
                 ["protocol"] = ProtocolVersion,
                 ["transport"] = "websocket",
-                ["rooms"] = new JsonArray(_roomsById.Values.Select(BuildRoomSummary).ToArray())
+                ["rooms"] = rooms
             };
         }
     }
+
+    private ClientState? FindAuthorizedRejoinClient(
+        Room room,
+        JsonObject request,
+        DateTime now)
+    {
+        if (!room.ReconnectEnabled ||
+            request["rejoinClaims"] is not JsonArray claims)
+        {
+            return null;
+        }
+        int checkedClaims = 0;
+        foreach (JsonNode? node in claims)
+        {
+            if (++checkedClaims > 32 || node is not JsonObject claim)
+            {
+                break;
+            }
+            if (!string.Equals(
+                    ReadString(claim, "roomId"),
+                    room.RoomId,
+                    StringComparison.Ordinal) ||
+                !ulong.TryParse(
+                    ReadString(claim, "netId"),
+                    out ulong netId))
+            {
+                continue;
+            }
+            string token = ReadString(claim, "rejoinToken");
+            ClientState? client = FindRejoinClient(room, netId, token, now);
+            if (client != null)
+            {
+                return client;
+            }
+        }
+        return null;
+    }
+
+    private ClientState? FindRejoinClient(Room room, ulong netId, string token, DateTime now) =>
+        room.Clients.FirstOrDefault(client =>
+            client.NetId == netId &&
+            client.ReconnectEnabled &&
+            string.Equals(client.RejoinToken, token, StringComparison.Ordinal) &&
+            ClientReservationActive(room, client, now));
+
+    private bool ClientReservationActive(Room room, ClientState client, DateTime now) =>
+        client.Data != null ||
+        (now - client.OfflineSince).TotalSeconds <= (room.ReconnectEnabled
+            ? _config.RejoinReservationSeconds
+            : _config.GraceSeconds);
+
+    private bool HostReservationActive(Room room, DateTime now) =>
+        room.HostData != null ||
+        (now - room.HostOfflineSince).TotalSeconds <= _config.GraceSeconds;
 
     private async Task<JsonObject> CreateRoomAsync(
         JsonObject request,
@@ -1043,6 +888,7 @@ internal sealed class WebRelayServer
         }
 
         Room room;
+        ControlSession control;
         lock (_gate)
         {
             if (_roomsById.Count >= _config.MaxRooms)
@@ -1060,11 +906,11 @@ internal sealed class WebRelayServer
                 SavedSlots = ParseSavedSlots(request),
                 HostReconnectEnabled = ReadBool(request, "reconnectEnabled")
             };
+            control = NewControl("host", room.RoomId, 0);
+            room.HostControl = control;
             _roomsById[room.RoomId] = room;
         }
 
-        ControlSession control = NewControl("host", room.RoomId, 0);
-        room.HostControl = control;
         Log($"房间已创建：{ShortRoomId(room.RoomId)}，房主 {room.HostName}，人数上限 {room.MaxPlayers}。");
         await SendRosterAsync(room.RoomId, cancellationToken);
         return new JsonObject
@@ -1086,6 +932,13 @@ internal sealed class WebRelayServer
     {
         string roomId = ReadString(request, "roomId");
         string rejoinToken = ReadString(request, "rejoinToken");
+        string requestId = ReadString(request, "joinRequestId");
+        Guid joinRequestId = Guid.Empty;
+        if (requestId.Length != 0 &&
+            (!Guid.TryParseExact(requestId, "N", out joinRequestId) || joinRequestId == Guid.Empty))
+        {
+            return Error("加入请求标识无效", "bad_request");
+        }
         string modVersion = ReadString(request, "modVersion");
         bool reconnectEnabled = ReadBool(request, "reconnectEnabled");
         if (ReadInt(request, "protocol", 0) != ProtocolVersion)
@@ -1097,6 +950,8 @@ internal sealed class WebRelayServer
             : 0;
         string nickname = SanitizeName(ReadString(request, "nickname"));
         ClientState client;
+        ControlSession control;
+        JsonObject response;
         Room? room;
         ControlSession? replacedControl = null;
         DataSession? replacedData = null;
@@ -1122,6 +977,20 @@ internal sealed class WebRelayServer
             {
                 return Error("玩家 ID 无效", "bad_request");
             }
+            DateTime now = DateTime.UtcNow;
+            ClientState? seat = room.Clients.Find(candidate => candidate.NetId == netId);
+            if (joinRequestId != Guid.Empty &&
+                seat?.PendingJoin is { } pending &&
+                pending.Id == joinRequestId &&
+                pending.ExpiresAt >= now &&
+                seat.Control != null &&
+                seat.Name == nickname &&
+                seat.ReconnectEnabled == reconnectEnabled &&
+                pending.PreviousRejoinToken == rejoinToken &&
+                ClientReservationActive(room, seat, now))
+            {
+                return BuildJoinResponse(room, seat, seat.Control, rejoinToken.Length != 0);
+            }
             ClientState? existing = null;
             if (!string.IsNullOrWhiteSpace(rejoinToken))
             {
@@ -1131,9 +1000,7 @@ internal sealed class WebRelayServer
                         "房间内存在未启用断线重连的玩家，重连功能已关闭",
                         "reconnect_disabled");
                 }
-                existing = room.Clients.FirstOrDefault(candidate =>
-                    candidate.NetId == netId &&
-                    candidate.RejoinToken == rejoinToken);
+                existing = FindRejoinClient(room, netId, rejoinToken, now);
                 if (existing == null)
                 {
                     return Error("玩家凭据无效", "rejoin_denied");
@@ -1143,7 +1010,7 @@ internal sealed class WebRelayServer
             {
                 return Error("对局已经开始", "rejoin_denied");
             }
-            else if (room.Clients.Any(candidate => candidate.NetId == netId))
+            else if (seat != null)
             {
                 return Error("该玩家 ID 已在房间中，请使用重连凭证重新加入", "duplicate_net_id");
             }
@@ -1191,6 +1058,13 @@ internal sealed class WebRelayServer
             {
                 _dataSessions.Remove(replacedData.Token);
             }
+            control = NewControl("client", roomId, client.ClientId);
+            client.Control = control;
+            if (joinRequestId != Guid.Empty)
+            {
+                client.PendingJoin = new JoinAttempt(joinRequestId, rejoinToken, now.AddSeconds(30));
+            }
+            response = BuildJoinResponse(room, client, control, rejoined);
         }
         if (replacedControl != null)
         {
@@ -1203,16 +1077,20 @@ internal sealed class WebRelayServer
         Log(rejoined
             ? $"玩家使用重连凭证加入：房间 {ShortRoomId(roomId)}，玩家 {client.NetId}，昵称 {client.Name}。"
             : $"玩家已加入房间：房间 {ShortRoomId(roomId)}，玩家 {client.NetId}，昵称 {client.Name}。");
-        ControlSession control = NewControl("client", roomId, client.ClientId);
-        client.Control = control;
         _ = SendRosterAsync(roomId, CancellationToken.None);
+        return response;
+    }
+
+    private JsonObject BuildJoinResponse(
+        Room room, ClientState client, ControlSession control, bool rejoined)
+    {
         return new JsonObject
         {
             ["ok"] = true,
             ["action"] = "join_room",
             ["protocol"] = ProtocolVersion,
             ["transport"] = "websocket",
-            ["roomId"] = roomId,
+            ["roomId"] = room.RoomId,
             ["clientToken"] = client.ClientToken,
             ["rejoinToken"] = client.RejoinToken,
             ["controlToken"] = control.Token,
@@ -1228,58 +1106,78 @@ internal sealed class WebRelayServer
     {
         string roomId = ReadString(request, "roomId");
         string hostToken = ReadString(request, "hostToken");
-        Room? room;
+        ControlSession? replaced;
+        JsonObject response;
         lock (_gate)
         {
-            _roomsById.TryGetValue(roomId, out room);
+            if (!_roomsById.TryGetValue(roomId, out Room? room) ||
+                hostToken != room.HostToken || !HostReservationActive(room, DateTime.UtcNow))
+            {
+                return Error("房主凭据无效", "rejoin_denied");
+            }
+            replaced = room.HostControl;
+            ControlSession control = ReplaceControlLocked("host", roomId, 0, replaced);
+            room.HostControl = control;
+            response = BuildResumeResponse(room, control, "resume_host");
         }
-        if (room == null || hostToken != room.HostToken)
+        if (replaced != null)
         {
-            return Error("房主凭据无效", "rejoin_denied");
+            _ = replaced.DisposeAsync();
         }
-        ControlSession control = NewControl("host", room.RoomId, 0);
-        room.HostControl = control;
-        return new JsonObject
-        {
-            ["ok"] = true,
-            ["action"] = "resume_host",
-            ["protocol"] = ProtocolVersion,
-            ["transport"] = "websocket",
-            ["roomId"] = room.RoomId,
-            ["controlToken"] = control.Token,
-            ["reconnectEnabled"] = room.ReconnectEnabled
-        };
+        return response;
     }
 
     private JsonObject ResumeClient(JsonObject request)
     {
         string clientToken = ReadString(request, "clientToken");
+        ControlSession? replaced = null;
+        JsonObject? response = null;
         lock (_gate)
         {
             foreach (Room room in _roomsById.Values)
             {
                 ClientState? client = room.Clients.FirstOrDefault(candidate =>
                     candidate.ClientToken == clientToken);
-                if (client == null)
+                if (client == null || !ClientReservationActive(room, client, DateTime.UtcNow))
                 {
                     continue;
                 }
-                ControlSession control = NewControl("client", room.RoomId, client.ClientId);
+                replaced = client.Control;
+                ControlSession control = ReplaceControlLocked("client", room.RoomId, client.ClientId, replaced);
                 client.Control = control;
-                return new JsonObject
-                {
-                    ["ok"] = true,
-                    ["action"] = "resume_client",
-                    ["protocol"] = ProtocolVersion,
-                    ["transport"] = "websocket",
-                    ["roomId"] = room.RoomId,
-                    ["controlToken"] = control.Token,
-                    ["reconnectEnabled"] = room.ReconnectEnabled
-                };
+                response = BuildResumeResponse(room, control, "resume_client");
+                break;
             }
         }
-        return Error("玩家凭据无效", "rejoin_denied");
+        if (replaced != null)
+        {
+            _ = replaced.DisposeAsync();
+        }
+        return response ?? Error("玩家凭据无效", "rejoin_denied");
     }
+
+    private ControlSession ReplaceControlLocked(
+        string role, string roomId, uint clientId, ControlSession? replaced)
+    {
+        if (replaced != null)
+        {
+            // Published data sessions keep their own registration and socket.
+            _controls.Remove(replaced.Token);
+        }
+        return NewControl(role, roomId, clientId);
+    }
+
+    private static JsonObject BuildResumeResponse(Room room, ControlSession control, string action) =>
+        new()
+        {
+            ["ok"] = true,
+            ["action"] = action,
+            ["protocol"] = ProtocolVersion,
+            ["transport"] = "websocket",
+            ["roomId"] = room.RoomId,
+            ["controlToken"] = control.Token,
+            ["reconnectEnabled"] = room.ReconnectEnabled
+        };
 
     private JsonObject LeaveRoom(JsonObject request)
     {
@@ -1310,6 +1208,7 @@ internal sealed class WebRelayServer
                     leavingData = client.Data;
                     client.Data = null;
                 }
+                _ = QueueHostPeerEventLocked(candidate, "peer_disconnected", client, CancellationToken.None);
                 break;
             }
         }
@@ -1319,12 +1218,6 @@ internal sealed class WebRelayServer
             {
                 _ = leavingData.DisposeAsync();
             }
-            _ = NotifyHostPeerAsync(
-                room,
-                "peer_disconnected",
-                leaving.NetId,
-                leaving.Name,
-                CancellationToken.None);
             _ = SendEventAsync(room, new JsonObject
             {
                 ["event"] = "client_left",
@@ -1393,13 +1286,20 @@ internal sealed class WebRelayServer
     private JsonObject SetStarted(JsonObject request)
     {
         string hostToken = ReadString(request, "hostToken");
+        bool started = ReadBool(request, "started");
+        Room? room;
         lock (_gate)
         {
-            Room? room = _roomsById.Values.FirstOrDefault(candidate =>
+            room = _roomsById.Values.FirstOrDefault(candidate =>
                 candidate.HostToken == hostToken);
-            if (room != null)
+            if (room == null)
             {
-                room.Started = ReadBool(request, "started");
+                return Error("房间不存在", "room_closed");
+            }
+            if (room.Started != started)
+            {
+                room.Started = started;
+                _ = SendRosterAsync(room.RoomId, CancellationToken.None);
             }
         }
         return new JsonObject { ["ok"] = true, ["action"] = "set_started" };
@@ -1512,21 +1412,37 @@ internal sealed class WebRelayServer
         List<ControlSession> sessions;
         lock (_gate)
         {
-            sessions = room.Clients
-                .Select(client => client.Control)
-                .Where(control => control != null)
-                .Select(control => control!)
-                .ToList();
-            if (room.HostControl != null)
-            {
-                sessions.Add(room.HostControl);
-            }
+            sessions = GetRoomControlsLocked(room);
         }
-        foreach (ControlSession session in sessions.Distinct())
+        await SendEventAsync(sessions, eventNode, cancellationToken);
+    }
+
+    private static List<ControlSession> GetRoomControlsLocked(Room room)
+    {
+        List<ControlSession> sessions = room.Clients
+            .Select(client => client.Control)
+            .OfType<ControlSession>()
+            .ToList();
+        if (room.HostControl != null)
+        {
+            sessions.Add(room.HostControl);
+        }
+        return sessions;
+    }
+
+    private static Task SendEventAsync(
+        List<ControlSession> sessions,
+        JsonObject eventNode,
+        CancellationToken cancellationToken)
+    {
+        byte[] payload = Encoding.UTF8.GetBytes(eventNode.ToJsonString(JsonOptions));
+        return Task.WhenAll(sessions.Select(SendToSessionAsync));
+
+        async Task SendToSessionAsync(ControlSession session)
         {
             try
             {
-                await session.SendAsync(eventNode.DeepClone(), cancellationToken);
+                await session.SendAsync(payload, cancellationToken);
             }
             catch
             {
@@ -1534,7 +1450,7 @@ internal sealed class WebRelayServer
         }
     }
 
-    private JsonObject BuildRoomSummary(Room room)
+    private JsonObject BuildRoomSummary(Room room, bool authorizedRejoin = false)
     {
         return new JsonObject
         {
@@ -1548,10 +1464,7 @@ internal sealed class WebRelayServer
                 !room.Started &&
                 room.Clients.Count < room.MaxPlayers - 1,
             ["started"] = room.Started,
-            ["rejoinable"] =
-                room.ReconnectEnabled &&
-                room.Clients.Count > 0 &&
-                room.HostData != null,
+            ["rejoinable"] = authorizedRejoin,
             ["reconnectEnabled"] = room.ReconnectEnabled,
             ["reservedPlayers"] = room.Clients.Count(client => client.Data == null),
             ["transport"] = "websocket",
@@ -1638,90 +1551,63 @@ internal sealed class WebRelayServer
         }
     }
 
+    private sealed record ExpiredSeat(ClientState Client, List<ControlSession> Recipients);
+
     private async Task StateLoopAsync(CancellationToken cancellationToken)
     {
+        Dictionary<Room, Task> pendingNotifications = new();
         while (!cancellationToken.IsCancellationRequested)
         {
             try
             {
-                List<(Room Room, ClientState Client)> expired = new();
+                Dictionary<Room, List<ExpiredSeat>> expired = new();
                 List<Room> expiredHosts = new();
                 lock (_gate)
                 {
-                    foreach (Room room in _roomsById.Values)
+                    DateTime now = DateTime.UtcNow;
+                    foreach (Room room in _roomsById.Values.ToArray())
                     {
-                        if (room.HostData == null &&
-                            (DateTime.UtcNow - room.HostLastSeen).TotalSeconds >
-                            _config.GraceSeconds)
+                        if (!HostReservationActive(room, now))
                         {
+                            RemoveRoomLocked(room);
                             expiredHosts.Add(room);
                             continue;
                         }
                         foreach (ClientState client in room.Clients.ToArray())
                         {
-                            int reservationSeconds = room.ReconnectEnabled
-                                ? _config.RejoinReservationSeconds
-                                : _config.GraceSeconds;
-                            // LastSeen only advances on application payloads.
-                            // A live data WebSocket can be quiet while the game
-                            // is loading, so only disconnected seats may expire.
-                            if (client.Data == null &&
-                                (DateTime.UtcNow - client.LastSeen).TotalSeconds >
-                                reservationSeconds)
+                            if (!ClientReservationActive(room, client, now))
                             {
-                                expired.Add((room, client));
+                                room.Clients.Remove(client);
+                                if (client.Control != null)
+                                {
+                                    _controls.Remove(client.Control.Token);
+                                }
+                                if (!expired.TryGetValue(room, out List<ExpiredSeat>? seats))
+                                {
+                                    seats = new();
+                                    expired.Add(room, seats);
+                                }
+                                seats.Add(new ExpiredSeat(client, GetRoomControlsLocked(room)));
                             }
                         }
                     }
                 }
+                foreach (Room room in pendingNotifications.Keys.ToArray())
+                {
+                    if (pendingNotifications[room].IsCompleted)
+                    {
+                        pendingNotifications.Remove(room);
+                    }
+                }
                 foreach (Room room in expiredHosts)
                 {
-                    lock (_gate)
-                    {
-                        RemoveRoomLocked(room);
-                    }
-                    Log($"房主离线超过宽限，房间已关闭：{ShortRoomId(room.RoomId)}。");
-                    await SendEventAsync(room, new JsonObject
-                    {
-                        ["event"] = "room_closed",
-                        ["reason"] = "房主连接超时"
-                    }, cancellationToken);
-                    await DisposeClientControlsAsync(room);
+                    pendingNotifications[room] = NotifySweepAsync(
+                        pendingNotifications.GetValueOrDefault(room), room, seats: null, cancellationToken);
                 }
-                foreach ((Room room, ClientState client) in expired)
+                foreach ((Room room, List<ExpiredSeat> seats) in expired)
                 {
-                    ControlSession? expiredControl = null;
-                    lock (_gate)
-                    {
-                        room.Clients.Remove(client);
-                        if (client.Control != null)
-                        {
-                            _controls.Remove(client.Control.Token);
-                            expiredControl = client.Control;
-                            client.Control = null;
-                        }
-                        if (client.Data != null)
-                        {
-                            _dataSessions.Remove(client.Data.Token);
-                        }
-                    }
-                    Log($"玩家席位已过期：房间 {ShortRoomId(room.RoomId)}，玩家 {client.NetId}，昵称 {client.Name}。");
-                    if (expiredControl != null)
-                    {
-                        _ = NotifyExpiredControlAsync(
-                            expiredControl,
-                            client.NetId,
-                            client.Name);
-                    }
-                    await SendEventAsync(room, new JsonObject
-                    {
-                        ["event"] = "client_expired",
-                        ["netId"] = client.NetId.ToString(),
-                        ["name"] = client.Name
-                    }, cancellationToken);
-                    await SendReconnectStateAsync(
-                        room,
-                        cancellationToken);
+                    pendingNotifications[room] = NotifySweepAsync(
+                        pendingNotifications.GetValueOrDefault(room), room, seats, cancellationToken);
                 }
                 await Task.Delay(1000, cancellationToken);
             }
@@ -1733,6 +1619,52 @@ internal sealed class WebRelayServer
             {
                 Log($"服务器状态循环错误：{error.Message}");
             }
+        }
+        await Task.WhenAll(pendingNotifications.Values);
+    }
+
+    private async Task NotifySweepAsync(
+        Task? previous, Room room, List<ExpiredSeat>? seats, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (previous != null)
+            {
+                await previous;
+            }
+            if (seats == null)
+            {
+                Log($"房主离线超过宽限，房间已关闭：{ShortRoomId(room.RoomId)}。");
+                await SendEventAsync(room, new JsonObject
+                {
+                    ["event"] = "room_closed",
+                    ["reason"] = "房主连接超时"
+                }, cancellationToken);
+                Task closeHost = room.HostControl?.DisposeAsync().AsTask() ?? Task.CompletedTask;
+                await Task.WhenAll(closeHost, DisposeClientControlsAsync(room));
+                return;
+            }
+
+            foreach (ExpiredSeat seat in seats)
+            {
+                ClientState client = seat.Client;
+                Log($"玩家席位已过期：房间 {ShortRoomId(room.RoomId)}，玩家 {client.NetId}，昵称 {client.Name}。");
+                Task notifyExpired = client.Control is { } control
+                    ? NotifyExpiredControlAsync(control, client.NetId, client.Name)
+                    : Task.CompletedTask;
+                await SendEventAsync(seat.Recipients, new JsonObject
+                {
+                    ["event"] = "client_expired",
+                    ["netId"] = client.NetId.ToString(),
+                    ["name"] = client.Name
+                }, cancellationToken);
+                await SendReconnectStateAsync(room, cancellationToken);
+                await notifyExpired;
+            }
+        }
+        catch (Exception error)
+        {
+            Log($"发送过期通知失败：房间 {ShortRoomId(room.RoomId)}，{error.Message}");
         }
     }
 
@@ -1841,23 +1773,4 @@ internal sealed class WebRelayServer
         }
     }
 
-    private static async Task AcknowledgeWebSocketCloseAsync(WebSocket socket)
-    {
-        if (socket.State != WebSocketState.CloseReceived)
-        {
-            return;
-        }
-        try
-        {
-            using CancellationTokenSource timeout =
-                new(TimeSpan.FromSeconds(2));
-            await socket.CloseOutputAsync(
-                WebSocketCloseStatus.NormalClosure,
-                "remote_closed",
-                timeout.Token);
-        }
-        catch
-        {
-        }
-    }
 }

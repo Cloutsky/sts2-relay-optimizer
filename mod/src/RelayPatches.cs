@@ -1,9 +1,13 @@
 using System.Threading.Tasks;
+using System.Diagnostics;
+using System.Reflection;
 using Godot;
 using HarmonyLib;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
+using MegaCrit.Sts2.Core.Helpers;
 using MegaCrit.Sts2.Core.Multiplayer;
 using MegaCrit.Sts2.Core.Nodes;
+using MegaCrit.Sts2.Core.Nodes.Screens.MainMenu;
 using MegaCrit.Sts2.Core.Platform;
 using MegaCrit.Sts2.Core.Platform.Steam;
 
@@ -72,6 +76,77 @@ internal static class RelayPatches
         }
     }
 
+    [HarmonyPatch(
+        typeof(SteamInitializer),
+        nameof(SteamInitializer.Initialized),
+        MethodType.Getter)]
+    private static class NonSteamHostPlatformPatch
+    {
+        private static void Postfix(ref bool __result)
+        {
+            __result = ResolveHostPlatform(
+                __result,
+                RelayConfig.IsUsable,
+                IsHostSubmenuStartup());
+        }
+    }
+
+    [HarmonyPatch(typeof(CommandLineHelper), nameof(CommandLineHelper.HasArg))]
+    private static class FastMpRelayHostPatch
+    {
+        private static bool Prefix(string key, ref bool __result)
+        {
+            if (!ShouldSuppressFastMp(
+                    key,
+                    RelayConfig.IsUsable,
+                    IsHostSubmenuStartup()))
+            {
+                return true;
+            }
+
+            __result = false;
+            return false;
+        }
+    }
+
+    private static bool IsHostSubmenuStartup()
+    {
+        StackFrame[] frames = new StackTrace(false).GetFrames();
+        foreach (StackFrame frame in frames.Take(16))
+        {
+            MethodBase? method = frame.GetMethod();
+            Type? declaringType = method?.DeclaringType;
+            if (declaringType == typeof(NMultiplayerHostSubmenu) &&
+                method?.Name == nameof(NMultiplayerHostSubmenu.StartHostAsync))
+            {
+                return true;
+            }
+            if (declaringType?.DeclaringType == typeof(NMultiplayerHostSubmenu) &&
+                declaringType.Name.Contains(
+                    nameof(NMultiplayerHostSubmenu.StartHostAsync),
+                    StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    internal static bool ResolveHostPlatform(
+        bool nativeSteamInitialized,
+        bool relayUsable,
+        bool hostSubmenuStartup) =>
+        nativeSteamInitialized ||
+        relayUsable && hostSubmenuStartup;
+
+    internal static bool ShouldSuppressFastMp(
+        string key,
+        bool relayUsable,
+        bool hostSubmenuStartup) =>
+        key == "fastmp" &&
+        relayUsable &&
+        hostSubmenuStartup;
+
     [HarmonyPatch(typeof(NetHostGameService), nameof(NetHostGameService.Disconnect))]
     private static class HostDisconnectPatch
     {
@@ -97,7 +172,8 @@ internal static class RelayPatches
                 return false;
             }
 
-            if (RelayNameDirectory.TryGet(playerId, out string name))
+            if (platformType == PlatformType.None &&
+                RelayNameDirectory.TryGet(playerId, out string name))
             {
                 __result = name;
                 return false;

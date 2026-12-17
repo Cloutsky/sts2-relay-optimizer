@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Collections;
 using Godot;
@@ -17,6 +18,7 @@ using MegaCrit.Sts2.Core.Events;
 using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
+using MegaCrit.Sts2.Core.Multiplayer.Serialization;
 using MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine;
 using MegaCrit.Sts2.Core.Nodes.Cards;
 using MegaCrit.Sts2.Core.Nodes.Cards.Holders;
@@ -31,9 +33,9 @@ namespace Sts2RelayOptimizer;
 
 internal static class RelayStateRestorer
 {
-    private static readonly object PhaseSync = new();
     private static readonly object RoomSync = new();
-    private static List<RelayPlayerTurnPhase> _restoredPhases = new();
+    private static readonly ConditionalWeakTable<CombatState, List<RelayPlayerTurnPhase>>
+        RestoredPhases = new();
     private static RelayRoomResumeState? _pendingRoomState;
     private static int _roomPostLoadRestored;
 
@@ -150,9 +152,9 @@ internal static class RelayStateRestorer
         RememberAndApplyTurnPhases(combat, snapshot);
         Callable.From(() =>
         {
-            if (CombatManager.Instance.DebugOnlyGetState() is { } currentCombat)
+            if (ReferenceEquals(CombatManager.Instance.DebugOnlyGetState(), combat))
             {
-                ApplyRememberedTurnPhases(currentCombat);
+                ApplyRememberedTurnPhases(combat);
             }
         }).CallDeferred();
     }
@@ -228,10 +230,10 @@ internal static class RelayStateRestorer
     public static (
         uint NextId,
         List<RelayCombatCardIdState> Cards,
-        string Fingerprint) CaptureCombatCardState(RunState state)
+        string Fingerprint) CaptureCombatCardState(IEnumerable<Player> players)
     {
         List<RelayCombatCardIdState> cards = new();
-        foreach (Player player in state.Players)
+        foreach (Player player in players)
         {
             if (player.PlayerCombatState == null)
             {
@@ -380,7 +382,7 @@ internal static class RelayStateRestorer
         foreach (NetFullCombatState.PowerState powerState in state.powers ?? new())
         {
             PowerModel power = ModelDb.GetById<PowerModel>(powerState.id)
-                .ToMutable(powerState.amount);
+                .ToMutable();
             power.ApplyInternal(creature, powerState.amount, silent: true);
         }
     }
@@ -486,19 +488,15 @@ internal static class RelayStateRestorer
                 Math.Max(1, state.turnNumber),
                 state.phase));
         }
-        lock (PhaseSync)
-        {
-            _restoredPhases = phases;
-        }
+        RestoredPhases.AddOrUpdate(combat, phases);
         ApplyRememberedTurnPhases(combat);
     }
 
     private static void ApplyRememberedTurnPhases(CombatState combat)
     {
-        List<RelayPlayerTurnPhase> phases;
-        lock (PhaseSync)
+        if (!RestoredPhases.TryGetValue(combat, out List<RelayPlayerTurnPhase>? phases))
         {
-            phases = _restoredPhases.ToList();
+            return;
         }
         foreach (RelayPlayerTurnPhase phase in phases)
         {
@@ -591,9 +589,11 @@ internal static class RelayStateRestorer
             throw new InvalidDataException(
                 $"战斗卡牌下一编号 {resume.nextCombatCardId} 未大于现有编号 {highestId}。");
         }
-        string actualFingerprint = CombatCardIdFingerprint(
-            cardIds,
+        CombatCardNextIdField.SetValue(
+            CombatCardDb,
             resume.nextCombatCardId);
+        var (actualNextId, actualCardIds, actualFingerprint) =
+            CaptureCombatCardState(combat.Players);
         if (!string.Equals(
                 actualFingerprint,
                 resume.combatCardFingerprint,
@@ -602,11 +602,8 @@ internal static class RelayStateRestorer
             throw new InvalidDataException(
                 $"战斗卡牌编号恢复校验失败：{actualFingerprint} != {resume.combatCardFingerprint}");
         }
-        CombatCardNextIdField.SetValue(
-            CombatCardDb,
-            resume.nextCombatCardId);
         RelayLog.Info(
-            $"恢复战斗卡牌编号：{cardIds.Count} 张，下一编号 {resume.nextCombatCardId}。");
+            $"恢复战斗卡牌编号：{actualCardIds.Count} 张，下一编号 {actualNextId}。");
     }
 
     private static uint ReadCombatCardNextId()
@@ -742,7 +739,7 @@ internal static class RelayStateRestorer
             localPlayer.PlayerCombatState?.Phase == PlayerTurnPhase.Play)
         {
             CombatManager.Instance.Unpause();
-            RunManager.Instance.ActionExecutor.Unpause();
+            RelayRejoinPause.ResumeRestoredPlayPhase();
         }
     }
 
@@ -1188,6 +1185,32 @@ internal static class RelayStateRestorer
         return Convert.ToHexString(hash);
     }
 
+    public static string CaptureRestoredRoomFingerprint(RelayRoomResumeState expected)
+    {
+        RelayRoomResumeState actual = CaptureRoomState();
+        if (expected.roomType == RoomType.Shop &&
+            !SerializeShopInventory(actual).AsSpan().SequenceEqual(
+                SerializeShopInventory(expected)))
+        {
+            throw new InvalidDataException("商店库存恢复校验失败。");
+        }
+        return actual.fingerprint;
+    }
+
+    private static byte[] SerializeShopInventory(RelayRoomResumeState room)
+    {
+        PacketWriter writer = new();
+        List<RelayShopPlayerResumeState> inventories = room.shopPlayers ?? new();
+        writer.WriteInt(inventories.Count);
+        foreach (RelayShopPlayerResumeState inventory in inventories.OrderBy(p => p.playerId))
+        {
+            writer.Write(inventory);
+        }
+        // Preserve the final partially written byte in the comparison.
+        writer.WriteByte(0);
+        return writer.Buffer[..writer.BytePosition];
+    }
+
     private static RelayRoomResumeState? GetPendingRoom(RoomType type)
     {
         lock (RoomSync)
@@ -1476,7 +1499,9 @@ internal static class RelayStateRestorer
                             ?.Invoke(card, new object[]
                             {
                                 new CardCreationResult(
-                                    CardModel.FromSerializable(entry.card))
+                                    player.RunState.LoadCard(
+                                        entry.card,
+                                        player))
                             });
                     }
                     if (entry.onSale)

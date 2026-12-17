@@ -53,7 +53,7 @@ internal static class RelayText
             ["save.no_match.body"] =
                 "No save slot matches \"{0}\". Players in the save:\n{1}",
             ["api.connected"] =
-                "Connected: the HTTP control channel and WebSocket data channel are available. {0} joinable rooms found.",
+                "HTTP room directory reachable. {0} rooms returned.",
             ["api.control_failed"] = "HTTP control connection failed: {0}",
             ["api.timeout"] =
                 "Connection to {0}:{1} timed out. Check the server address, HTTP port, and firewall.",
@@ -149,7 +149,7 @@ internal static class RelayText
                 "存档中有 {0} 个玩家都叫“{1}”。为避免接管错误角色，当前不会自动加入。",
             ["save.no_match.title"] = "没有匹配的存档槽位",
             ["save.no_match.body"] = "当前昵称“{0}”没有对应的存档槽位。存档中的玩家：\n{1}",
-            ["api.connected"] = "连接成功：HTTP 控制面与 WebSocket 数据通道可用，当前有 {0} 个可加入房间。",
+            ["api.connected"] = "HTTP 房间目录可访问，返回了 {0} 个房间。",
             ["api.control_failed"] = "HTTP 控制面连接失败：{0}",
             ["api.timeout"] = "{0}:{1} 连接超时。检查服务器地址、HTTP 端口和防火墙。",
             ["api.http_failed"] = "{0}:{1} HTTP 连接失败：{2}",

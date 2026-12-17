@@ -27,7 +27,9 @@ param(
 
     [switch]$ClientCompatibilityChanged,
 
-    [int]$ProtocolVersion = 0
+    [int]$ProtocolVersion = 0,
+
+    [string[]]$IncludeFiles = @()
 )
 
 $ErrorActionPreference = 'Stop'
@@ -54,7 +56,7 @@ function Run-Git {
         [switch]$AllowFailure
     )
 
-    $output = & git -C $projectRoot -c core.safecrlf=false @Arguments 2>&1
+    $output = & git -C $projectRoot -c core.safecrlf=false -c core.quotepath=false @Arguments 2>&1
     $exitCode = $LASTEXITCODE
     if ($exitCode -ne 0 -and -not $AllowFailure) {
         throw "git $($Arguments -join ' ') failed:`n$($output -join $newLine)"
@@ -73,7 +75,7 @@ function Get-ChangedFiles {
 
     $files = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     if (-not [string]::IsNullOrWhiteSpace($BaseCommit)) {
-        foreach ($path in @(Run-Git @('diff', '--name-only', $BaseCommit, '--'))) {
+        foreach ($path in @(Run-Git @('diff', '--no-renames', '--name-only', $BaseCommit, '--'))) {
             if (-not [string]::IsNullOrWhiteSpace($path)) {
                 $null = $files.Add(($path -replace '\\', '/'))
             }
@@ -85,6 +87,28 @@ function Get-ChangedFiles {
         }
     }
     return @($files | Sort-Object)
+}
+
+function Commit-ReleaseFiles {
+    param(
+        [string[]]$Files,
+        [string[]]$ArchiveDirectories = @(),
+        [string]$Message
+    )
+
+    $pending = @(Get-ChangedFiles -BaseCommit 'HEAD' | Where-Object {
+        $path = $_
+        $path -cin $Files -or @($ArchiveDirectories | Where-Object {
+            $path.StartsWith("$_/", [StringComparison]::Ordinal)
+        }).Count -gt 0
+    })
+    if ($pending.Count -eq 0) {
+        return
+    }
+
+    Run-Git (@('--literal-pathspecs', 'add', '-A', '--') + $pending) | Out-Null
+    Run-Git (@('--literal-pathspecs', 'commit', '--only', '-m', $Message, '--') + $pending) | Out-Null
+    Write-Output "Committed: $Message"
 }
 
 function Increment-SemVer {
@@ -473,8 +497,12 @@ foreach ($path in @($manifestPath, $clientVersionPath, $changelogPath, $workshop
         throw "Required project file not found: $path"
     }
 }
-if (-not (Test-Path -LiteralPath $serverVersionPath)) {
-    Write-Utf8File -Path $serverVersionPath -Content '1.1.0'
+$pendingFiles = @(Get-ChangedFiles -BaseCommit 'HEAD')
+$includeFiles = @($IncludeFiles | ForEach-Object { ($_ -replace '\\', '/') -replace '^\./', '' })
+foreach ($file in $includeFiles) {
+    if ($file -cnotin $pendingFiles) {
+        throw "IncludeFiles entries must be changed repository-relative file paths: $file"
+    }
 }
 
 if ($WorkshopMetadataOnly) {
@@ -491,18 +519,32 @@ if ($WorkshopMetadataOnly) {
 
     $archiveRoot = Join-Path $projectRoot "releases\workshop-$releaseVersion"
     $archiveWorkshopJson = Join-Path $archiveRoot 'sts2_relay_optimizer\workshop.json'
+    $metadataFiles = @(
+        "releases/workshop-$releaseVersion/sts2_relay_optimizer/workshop.json"
+        "releases/workshop-$releaseVersion/SHA256SUMS.txt"
+    )
+    $metadataConflicts = @($pendingFiles | Where-Object {
+        $_ -cin $metadataFiles -and $_ -cnotin $includeFiles
+    })
     $metadataPlan = [pscustomobject]@{
         Action = 'Republish workshop metadata'
         Version = $releaseVersion
         Summary = $Summary
         Steam = 'upload'
         Archive = $archiveRoot
+        CommitFiles = @($metadataFiles + $includeFiles | Sort-Object -Unique)
+        GeneratedFileConflicts = $metadataConflicts
+        ExcludedChanges = @($pendingFiles | Where-Object { $_ -cnotin ($metadataFiles + $includeFiles) })
         SourcePush = $SourceBranch
         GitHubRelease = 'skipped'
     }
     if ($DryRun) {
         $metadataPlan | ConvertTo-Json
         return
+    }
+
+    if ($metadataConflicts.Count -gt 0) {
+        throw "Workshop archive files have pending edits. Include them explicitly with -IncludeFiles or move the edits out of those files: $($metadataConflicts -join ', ')"
     }
 
     if (-not (Test-Path -LiteralPath $uploader)) {
@@ -545,15 +587,8 @@ if ($WorkshopMetadataOnly) {
         -OutputPath (Join-Path $archiveRoot 'SHA256SUMS.txt')
     Write-Output "Updated workshop archive: $archiveRoot"
 
-    $pending = @(Run-Git @('status', '--porcelain'))
-    if (-not $NoCommit -and $pending.Count -gt 0) {
-        Run-Git @('add', '-A', '--', '.') | Out-Null
-        Run-Git @(
-            'commit',
-            '-m',
-            "docs: 更新 $releaseVersion 创意工坊说明"
-        ) | Out-Null
-        Write-Output 'Committed workshop metadata update.'
+    if (-not $NoCommit) {
+        Commit-ReleaseFiles -Files $metadataPlan.CommitFiles -Message "docs: 更新 $releaseVersion 创意工坊说明"
     }
 
     $remoteUrl = "https://github.com/$Repository.git"
@@ -582,16 +617,18 @@ $baseCommit = if ($baseCommitResult.ExitCode -eq 0) {
     ''
 }
 $changedFiles = Get-ChangedFiles -BaseCommit $baseCommit
-$modChanged = @($changedFiles | Where-Object {
+$modFiles = @($changedFiles | Where-Object {
     $_ -eq 'sts2_relay_optimizer.json' -or
     $_ -eq 'CLIENT_VERSION' -or
     $_ -eq 'mod/Sts2RelayOptimizer.csproj' -or
     $_ -like 'mod/*'
-}).Count -gt 0
-$serverChanged = @($changedFiles | Where-Object {
+})
+$serverFiles = @($changedFiles | Where-Object {
     $_ -like 'server/*' -or
     $_ -like 'scripts/server/*'
-}).Count -gt 0
+})
+$modChanged = $modFiles.Count -gt 0
+$serverChanged = $serverFiles.Count -gt 0
 
 if (-not $modChanged -and -not $serverChanged) {
     throw "No mod or server changes were found since the last VERSION change ($baseCommit)."
@@ -604,7 +641,11 @@ if ($ProtocolVersion -lt 0) {
 }
 
 $workingClientVersion = (Get-Content -LiteralPath $clientVersionPath -Raw).Trim()
-$workingServerVersion = (Get-Content -LiteralPath $serverVersionPath -Raw).Trim()
+$workingServerVersion = if (Test-Path -LiteralPath $serverVersionPath) {
+    (Get-Content -LiteralPath $serverVersionPath -Raw).Trim()
+} else {
+    '1.1.0'
+}
 $oldClientVersion = $workingClientVersion
 $oldServerVersion = $workingServerVersion
 if (-not [string]::IsNullOrWhiteSpace($baseCommit)) {
@@ -663,10 +704,37 @@ if ($modChanged) { $channels += 'Steam 创意工坊' }
 if ($serverChanged -and -not $SkipGitHubRelease) { $channels += "GitHub Release server-v$newServerVersion" }
 if ($channels.Count -eq 0) { $channels += '仅本地归档' }
 
+$generatedFiles = @('CHANGELOG.md', 'README.md', 'docs/VERSIONING.md')
+$archiveDirectories = @()
+if ($modChanged) {
+    $generatedFiles += @('VERSION', 'sts2_relay_optimizer.json')
+    $archiveDirectories += "releases/workshop-$newClientVersion"
+    if ($ClientCompatibilityChanged) { $generatedFiles += 'CLIENT_VERSION' }
+    if ($ClientCompatibilityChanged -or $ProtocolVersion -gt 0) {
+        $generatedFiles += 'mod/src/RelayBuildInfo.cs'
+    }
+}
+if ($serverChanged) {
+    $generatedFiles += 'SERVER_VERSION'
+    $archiveDirectories += "releases/server-v$newServerVersion"
+}
+if (-not (Test-Path -LiteralPath $serverVersionPath)) {
+    $generatedFiles += 'SERVER_VERSION'
+}
+$releaseFiles = @($modFiles + $serverFiles + $includeFiles + $generatedFiles | Sort-Object -Unique)
+$generatedConflicts = @($pendingFiles | Where-Object {
+    $_ -cin $generatedFiles -and
+    $_ -cnotin ($modFiles + $serverFiles + $includeFiles + @('VERSION', 'SERVER_VERSION'))
+})
+
 $plan = [pscustomobject]@{
     ChangeType = $ChangeType
     Summary = $Summary
-    ChangedFiles = $changedFiles
+    ChangedFiles = @($modFiles + $serverFiles + $includeFiles | Sort-Object -Unique)
+    CommitFiles = $releaseFiles
+    ArchiveDirectories = $archiveDirectories
+    GeneratedFileConflicts = $generatedConflicts
+    ExcludedChanges = @($pendingFiles | Where-Object { $_ -cnotin $releaseFiles })
     ModChanged = $modChanged
     ClientVersion = "$oldClientVersion -> $newClientVersion"
     ServerChanged = $serverChanged
@@ -678,6 +746,15 @@ $plan = [pscustomobject]@{
 if ($DryRun) {
     $plan | ConvertTo-Json -Depth 10
     return
+}
+
+if ($generatedConflicts.Count -gt 0) {
+    throw "Release output files have pending edits. Include them explicitly with -IncludeFiles or move the edits out of those files: $($generatedConflicts -join ', ')"
+}
+foreach ($archive in $archiveDirectories) {
+    if (Test-Path -LiteralPath (Join-Path $projectRoot $archive)) {
+        throw "Release archive already exists: $archive"
+    }
 }
 
 if ($modChanged -and -not $SkipSteamUpload) {
@@ -723,7 +800,7 @@ if ($modChanged) {
         -NewVersion $newClientVersion `
         -ChangeNote $Summary
 }
-if ($serverChanged) {
+if ($serverChanged -or -not (Test-Path -LiteralPath $serverVersionPath)) {
     Set-ExactVersion -Path $serverVersionPath -Version $newServerVersion
 }
 
@@ -849,11 +926,9 @@ if ($serverChanged) {
 }
 
 if (-not $NoCommit) {
-    Run-Git @('add', '-A', '--', '.') | Out-Null
     $commitPrefix = if ($ChangeType -eq 'Feature') { 'feat' } else { 'fix' }
     $commitMessage = "${commitPrefix}: $Summary"
-    Run-Git @('commit', '-m', $commitMessage) | Out-Null
-    Write-Output "Committed: $commitMessage"
+    Commit-ReleaseFiles -Files $plan.CommitFiles -ArchiveDirectories $plan.ArchiveDirectories -Message $commitMessage
 }
 
 if ($serverChanged -and -not $SkipGitHubRelease) {

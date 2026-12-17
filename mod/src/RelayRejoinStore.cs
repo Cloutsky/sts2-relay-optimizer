@@ -90,8 +90,7 @@ internal static class RelayRejoinStore
         string roomId,
         string roomName,
         ulong netId,
-        string rejoinToken,
-        int reservationSeconds)
+        string rejoinToken)
     {
         if (string.IsNullOrWhiteSpace(roomId) ||
             string.IsNullOrWhiteSpace(rejoinToken) ||
@@ -133,7 +132,11 @@ internal static class RelayRejoinStore
         }
     }
 
-    public static void Forget(string host, int port, string roomId)
+    public static void Forget(
+        string host,
+        int port,
+        string roomId,
+        string? expectedToken = null)
     {
         if (string.IsNullOrWhiteSpace(roomId))
         {
@@ -147,31 +150,12 @@ internal static class RelayRejoinStore
             {
                 return;
             }
-            if (tickets.RemoveAll(ticket => string.Equals(
-                    ticket.RoomId,
-                    roomId,
-                    StringComparison.Ordinal)) > 0)
-            {
-                SaveUnsafe(ledger);
-            }
-        }
-    }
-
-    public static void PruneMissingRooms(
-        string host,
-        int port,
-        IEnumerable<string> activeRoomIds)
-    {
-        HashSet<string> active = activeRoomIds.ToHashSet(StringComparer.Ordinal);
-        lock (Sync)
-        {
-            Ledger ledger = LoadUnsafe();
-            string key = ServerKey(host, port);
-            if (!ledger.Servers.TryGetValue(key, out List<Ticket>? tickets))
-            {
-                return;
-            }
-            if (tickets.RemoveAll(ticket => !active.Contains(ticket.RoomId)) > 0)
+            if (tickets.RemoveAll(ticket =>
+                    string.Equals(ticket.RoomId, roomId, StringComparison.Ordinal) &&
+                    (expectedToken == null || string.Equals(
+                        ticket.RejoinToken,
+                        expectedToken,
+                        StringComparison.Ordinal))) > 0)
             {
                 SaveUnsafe(ledger);
             }

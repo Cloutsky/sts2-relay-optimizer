@@ -1,7 +1,8 @@
 param(
     [string]$GameRoot = 'E:\SteamLibrary\steamapps\common\Slay the Spire 2',
     [string]$Configuration = 'Release',
-    [switch]$SkipLinuxServer
+    [switch]$SkipLinuxServer,
+    [string]$Snapshot = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -12,11 +13,6 @@ if (-not (Test-Path -LiteralPath $assembly)) {
     throw "Game assembly not found: $assembly"
 }
 
-$dist = Join-Path $projectRoot 'dist'
-$modDist = Join-Path $dist 'sts2_relay_optimizer'
-$serverRoot = Join-Path $dist 'relay-server'
-$winServerDist = Join-Path $serverRoot 'windows-x64'
-$linuxServerDist = Join-Path $serverRoot 'linux-x64'
 $version = (Get-Content -LiteralPath (Join-Path $projectRoot 'VERSION') -Raw).Trim()
 $serverVersionFile = Join-Path $projectRoot 'SERVER_VERSION'
 $serverVersion = if (Test-Path -LiteralPath $serverVersionFile) {
@@ -35,9 +31,28 @@ if ($manifest.version -ne $version) {
     throw "VERSION ($version) does not match sts2_relay_optimizer.json."
 }
 
-foreach ($path in @($modDist, $serverRoot)) {
-    if (Test-Path -LiteralPath $path) {
-        Remove-Item -LiteralPath $path -Recurse -Force
+$dist = Join-Path $projectRoot 'dist'
+if ($Snapshot) {
+    if ($Snapshot -notmatch ('^' + [regex]::Escape($version) + '\.[1-9]\d*$')) {
+        throw "Snapshot must use the current version with a positive fourth number: $version.N"
+    }
+    $priorSnapshots = Get-ChildItem -LiteralPath $dist -Directory -Filter "beta-$version.*" -ErrorAction SilentlyContinue |
+        ForEach-Object { $_.Name.Substring(5) -as [version] }
+    if (@($priorSnapshots | Where-Object { $_ -ge [version]$Snapshot }).Count -gt 0) {
+        throw "Snapshot must be newer than every existing snapshot for $version."
+    }
+    $dist = Join-Path $dist "beta-$Snapshot"
+    New-Item -ItemType Directory -Path $dist | Out-Null
+}
+$modDist = Join-Path $dist 'sts2_relay_optimizer'
+$serverRoot = Join-Path $dist 'relay-server'
+$winServerDist = Join-Path $serverRoot 'windows-x64'
+$linuxServerDist = Join-Path $serverRoot 'linux-x64'
+if (-not $Snapshot) {
+    foreach ($path in @($modDist, $serverRoot)) {
+        if (Test-Path -LiteralPath $path) {
+            Remove-Item -LiteralPath $path -Recurse -Force
+        }
     }
 }
 New-Item -ItemType Directory -Path $modDist, $winServerDist -Force | Out-Null
@@ -84,22 +99,34 @@ if (-not $SkipLinuxServer) {
     Write-Output "Linux server:   $linuxServerDist"
 }
 
-Get-ChildItem -LiteralPath $dist -File -Filter 'sts2_relay_optimizer-*.zip' |
-    Remove-Item -Force
-Get-ChildItem -LiteralPath $dist -File -Filter 'sts2_relay_server-*-x64-*.zip' |
-    Remove-Item -Force
-$zipMod = Join-Path $dist "sts2_relay_optimizer-$version.zip"
-$zipWinServer = Join-Path $dist "sts2_relay_server-windows-x64-$serverVersion.zip"
-if (Test-Path -LiteralPath $zipMod) { Remove-Item -LiteralPath $zipMod -Force }
-if (Test-Path -LiteralPath $zipWinServer) { Remove-Item -LiteralPath $zipWinServer -Force }
+if ($Snapshot) {
+    $modArchiveVersion = "beta-$Snapshot"
+    $serverArchiveVersion = "beta-$Snapshot"
+} else {
+    $modArchiveVersion = $version
+    $serverArchiveVersion = $serverVersion
+    Get-ChildItem -LiteralPath $dist -File -Filter 'sts2_relay_optimizer-*.zip' |
+        Remove-Item -Force
+    Get-ChildItem -LiteralPath $dist -File -Filter 'sts2_relay_server-*-x64-*.zip' |
+        Remove-Item -Force
+}
+$zipMod = Join-Path $dist "sts2_relay_optimizer-$modArchiveVersion.zip"
+$zipWinServer = Join-Path $dist "sts2_relay_server-windows-x64-$serverArchiveVersion.zip"
 Compress-Archive -Path $modDist -DestinationPath $zipMod
 Compress-Archive -Path $winServerDist -DestinationPath $zipWinServer
 if (-not $SkipLinuxServer) {
-    $zipLinuxServer = Join-Path $dist "sts2_relay_server-linux-x64-$serverVersion.zip"
-    if (Test-Path -LiteralPath $zipLinuxServer) { Remove-Item -LiteralPath $zipLinuxServer -Force }
+    $zipLinuxServer = Join-Path $dist "sts2_relay_server-linux-x64-$serverArchiveVersion.zip"
     Compress-Archive -Path $linuxServerDist -DestinationPath $zipLinuxServer
 }
 
-Write-Output "Release archives written to $dist"
+if ($Snapshot) {
+    Get-ChildItem -LiteralPath $dist -File -Filter '*.zip' | Sort-Object Name |
+        ForEach-Object { "$((Get-FileHash -LiteralPath $_.FullName).Hash)  $($_.Name)" } |
+        Set-Content -LiteralPath (Join-Path $dist 'SHA256SUMS.txt') -Encoding ascii
+    $dllHash = (Get-FileHash -LiteralPath (Join-Path $modDist 'sts2_relay_optimizer.dll')).Hash
+    "Snapshot: beta $Snapshot", "Built: $([DateTimeOffset]::Now.ToString('o'))", "DLL SHA-256: $dllHash" |
+        Set-Content -LiteralPath (Join-Path $dist 'BUILDINFO.txt') -Encoding ascii
+}
+Write-Output "Archives written to $dist"
 
 

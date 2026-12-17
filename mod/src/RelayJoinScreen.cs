@@ -66,10 +66,8 @@ internal static class RelayJoinScreen
                 RelayConfig.ServerHost,
                 RelayConfig.ServerPort,
                 CancellationToken.None);
-            RelayRejoinStore.PruneMissingRooms(
-                RelayConfig.ServerHost,
-                RelayConfig.ServerPort,
-                rooms.Select(room => room.RoomId));
+            // The directory only lists rooms that can be joined right now.
+            // An offline host can hide a room while its rejoin ticket is still valid.
             rooms = await ResolveSavedSlotNamesAsync(rooms, CancellationToken.None);
             rooms = RelayRoomCatalog.Replace(rooms);
         }
@@ -135,7 +133,6 @@ internal static class RelayJoinScreen
     {
         try
         {
-            RefreshNames(room.Players);
             ulong? selectedNetId = ResolveJoinNetId(room);
             if (!selectedNetId.HasValue)
             {
@@ -144,7 +141,6 @@ internal static class RelayJoinScreen
             ulong netId = selectedNetId.Value;
             string localName = RelaySteamNames.LocalNickname ??
                 RelayConfig.EffectiveNickname;
-            RelayNameDirectory.Register(netId, localName);
             string? rejoinToken =
                 room.ReconnectEnabled &&
                 RelayConfig.ReconnectEnabled &&
@@ -281,13 +277,6 @@ internal static class RelayJoinScreen
         }).ToList();
     }
 
-    private static void RefreshNames(IEnumerable<RelayPlayerInfo> players)
-    {
-        foreach (RelayPlayerInfo player in players)
-        {
-            RelayNameDirectory.Register(player.NetId, player.Name);
-        }
-    }
 
     private static void SetTitle(Node screen, string text)
     {

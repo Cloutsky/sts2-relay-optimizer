@@ -124,6 +124,17 @@ internal static class RelayPeerInputResync
         }
     }
 
+    public static void Detach(INetGameService netService)
+    {
+        if (AttachedServices.Remove(netService))
+        {
+            netService.UnregisterMessageHandler<RelayPeerInputRefreshMessage>(
+                OnRefreshRequested);
+            netService.UnregisterMessageHandler<RelayPeerInputSnapshotMessage>(
+                OnSnapshotReceived);
+        }
+    }
+
     public static void RequestFullRefresh()
     {
         ForcePublishLocalState();

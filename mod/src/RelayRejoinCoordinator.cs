@@ -91,20 +91,40 @@ internal sealed class RelayRunResumeSubscription : IDisposable
 internal static class RelayRejoinCoordinator
 {
     private static readonly object Sync = new();
-    private static readonly Dictionary<ulong, uint> HostExpectedChecksums = new();
-    private static readonly Dictionary<ulong, string> HostRoomFingerprints = new();
-    private static readonly Dictionary<ulong, CancellationTokenSource> HostTimeouts = new();
+    private static readonly Dictionary<ulong, HostRecovery> HostRecoveries = new();
+    private static readonly HashSet<ulong> PeerRecoveryRequests = new();
     private static readonly HashSet<ulong> OfflinePlayers = new();
+    private static INetGameService? _boundService;
+    private static RunState? _boundRun;
     private static int _fillingOfflineReadySignals;
+
+    private sealed class HostRecovery(NetHostGameService host, RunState run)
+    {
+        public NetHostGameService Host { get; } = host;
+        public RunState Run { get; } = run;
+        public CancellationTokenSource Timeout { get; } = new();
+        public ExpectedSnapshot? Snapshot { get; set; }
+    }
+
+    private sealed record ExpectedSnapshot(long RunStartTime, uint Checksum, string RoomFingerprint);
 
     public static RelayRunResumeSubscription PrepareClient(INetGameService netService) =>
         new(netService);
+
+    public static bool TryRegisterHostRecoveryRequest(ulong peerId)
+    {
+        lock (Sync)
+        {
+            return PeerRecoveryRequests.Add(peerId);
+        }
+    }
 
     public static void BeginHostResume(ulong peerId)
     {
         if (!RelayRejoinPolicy.Enabled ||
             RunManager.Instance.NetService is not NetHostGameService host ||
-            !host.IsConnected)
+            !host.IsConnected ||
+            RunManager.Instance.DebugOnlyGetState() is not { } run)
         {
             return;
         }
@@ -132,78 +152,72 @@ internal static class RelayRejoinCoordinator
         }
 
         RelayRejoinPause.Set(true);
+        HostRecovery attempt = new(host, run);
         lock (Sync)
         {
-            if (HostTimeouts.Remove(peerId, out CancellationTokenSource? previous))
-            {
-                previous.Cancel();
-                previous.Dispose();
-            }
-            CancellationTokenSource timeout = new();
-            HostTimeouts[peerId] = timeout;
-            _ = TimeoutHostRecoveryAsync(host, peerId, timeout);
+            HostRecoveries.Add(peerId, attempt);
+            _ = TimeoutHostRecoveryAsync(peerId, attempt);
         }
         host.SendMessage(new RelayRejoinPauseMessage
         {
             paused = true,
             reason = "正在恢复掉线玩家的对局状态"
         });
-        Callable.From(() => SendHostSnapshot(host, peerId)).CallDeferred();
+        Callable.From(() => SendHostSnapshot(peerId, attempt)).CallDeferred();
     }
 
     public static void OnHostSnapshotReady(RelayRunResumeReadyMessage message, ulong senderId)
     {
-        if (RunManager.Instance.NetService is not NetHostGameService host)
+        HostRecovery attempt;
+        ExpectedSnapshot snapshot;
+        lock (Sync)
         {
-            return;
+            if (!HostRecoveries.TryGetValue(senderId, out HostRecovery? current) ||
+                !IsCurrentRun(current) ||
+                current.Snapshot is not { } sent ||
+                message.runStartTime != sent.RunStartTime)
+            {
+                return;
+            }
+            attempt = current;
+            snapshot = sent;
         }
 
-        bool checksumMatches;
-        bool roomFingerprintMatches;
-        bool currentRoomMatches;
+        NetHostGameService host = attempt.Host;
+        bool checksumMatches = message.checksum == snapshot.Checksum;
+        bool roomFingerprintMatches = string.Equals(
+            message.roomStateFingerprint,
+            snapshot.RoomFingerprint,
+            StringComparison.Ordinal);
         string currentTurnControlFingerprint =
             RelayTurnControlSnapshot.Fingerprint(
                 RelayStateRestorer.CaptureTurnControl());
         string currentRoomFingerprint =
             RelayStateRestorer.CaptureRoomState().fingerprint;
-        lock (Sync)
+        bool currentRoomMatches = string.Equals(
+            currentRoomFingerprint,
+            snapshot.RoomFingerprint,
+            StringComparison.Ordinal);
+        bool turnControlMatches = string.Equals(
+            message.turnControlFingerprint,
+            currentTurnControlFingerprint,
+            StringComparison.Ordinal);
+        if (!TryFinishHostRecovery(senderId, attempt))
         {
-            checksumMatches =
-                HostExpectedChecksums.TryGetValue(senderId, out uint expected) &&
-                message.checksum == expected;
-            HostRoomFingerprints.TryGetValue(
-                senderId,
-                out string? expectedRoom);
-            roomFingerprintMatches = expectedRoom != null &&
-                string.Equals(
-                    message.roomStateFingerprint,
-                    expectedRoom,
-                    StringComparison.Ordinal);
-            currentRoomMatches = expectedRoom != null &&
-                string.Equals(
-                    currentRoomFingerprint,
-                    expectedRoom,
-                    StringComparison.Ordinal);
-            HostExpectedChecksums.Remove(senderId);
-            HostRoomFingerprints.Remove(senderId);
-            if (HostTimeouts.Remove(senderId, out CancellationTokenSource? timeout))
-            {
-                timeout.Cancel();
-                timeout.Dispose();
-            }
+            return;
         }
         bool successful = message.success &&
             checksumMatches &&
             roomFingerprintMatches &&
             currentRoomMatches &&
-            string.Equals(
-                message.turnControlFingerprint,
-                currentTurnControlFingerprint,
-                StringComparison.Ordinal);
+            turnControlMatches;
         if (!successful)
         {
             RelayLog.Warn(
-                $"玩家 {senderId} 中途恢复校验失败：{message.detail}；checksum={checksumMatches}，客户端房间指纹={roomFingerprintMatches}，房主房间指纹={currentRoomMatches}。");
+                $"玩家 {senderId} 中途恢复校验失败（RunStartTime={snapshot.RunStartTime}）：" +
+                $"{message.detail}；ready={message.success}，checksum={checksumMatches}，" +
+                $"客户端房间指纹={roomFingerprintMatches}，房主房间指纹={currentRoomMatches}，" +
+                $"回合控制指纹={turnControlMatches}。");
             SendResumeStateIfIdle(host, "恢复失败，已取消等待");
             try
             {
@@ -239,6 +253,27 @@ internal static class RelayRejoinCoordinator
             OfflinePlayers.Add(peerId);
         }
         return TryCompleteOfflineReadySignals();
+    }
+
+    public static void ResetHostPeerRecovery(ulong peerId)
+    {
+        HostRecovery? attempt;
+        lock (Sync)
+        {
+            PeerRecoveryRequests.Remove(peerId);
+            if (!HostRecoveries.Remove(peerId, out attempt))
+            {
+                return;
+            }
+            CancelTimeout(attempt);
+        }
+        if (!IsCurrentRun(attempt))
+        {
+            return;
+        }
+
+        RelayLog.Info($"玩家 {peerId} 的数据连接在恢复完成前结束，已结束本次恢复。");
+        SendResumeStateIfIdle(attempt.Host, "正在恢复的玩家连接已结束");
     }
 
     public static void RetryOfflineReadySignals()
@@ -311,30 +346,46 @@ internal static class RelayRejoinCoordinator
 
     public static void AttachRunHandlers(RunManager runManager)
     {
+        INetGameService netService = runManager.NetService;
+        RunState? run = runManager.DebugOnlyGetState();
+        if (ReferenceEquals(_boundService, netService) && ReferenceEquals(_boundRun, run))
+        {
+            return;
+        }
+        DetachRunHandlers();
         if (!RelayConfig.ReconnectEnabled)
         {
             return;
         }
         RelayRejoinPause.ApplyPendingPause();
-        INetGameService netService = runManager.NetService;
-        netService.RegisterMessageHandler<RelayRunResumeMessage>(OnSnapshotInRun);
         netService.RegisterMessageHandler<RelayRunResumeReadyMessage>(OnHostSnapshotReady);
         netService.RegisterMessageHandler<RelayRejoinPauseMessage>(OnPauseChanged);
         netService.RegisterMessageHandler<RelayResumeBaselineMessage>(OnResumeBaseline);
         RelayPeerInputResync.Attach();
+        _boundService = netService;
+        _boundRun = run;
     }
 
-    private static void OnSnapshotInRun(RelayRunResumeMessage message, ulong senderId)
+    public static void DetachRunHandlers()
     {
-        if (RunManager.Instance.NetService.Type != NetGameType.Client)
+        if (_boundService is { } netService)
         {
-            return;
+            netService.UnregisterMessageHandler<RelayRunResumeReadyMessage>(OnHostSnapshotReady);
+            netService.UnregisterMessageHandler<RelayRejoinPauseMessage>(OnPauseChanged);
+            netService.UnregisterMessageHandler<RelayResumeBaselineMessage>(OnResumeBaseline);
+            RelayPeerInputResync.Detach(netService);
+            _boundService = null;
+            _boundRun = null;
         }
-        // During initial restore the dedicated subscription consumes the message.
-        // After the run is rebuilt this handler only validates unexpected duplicates.
-        if (message.runStartTime <= 0)
+        lock (Sync)
         {
-            return;
+            foreach (HostRecovery attempt in HostRecoveries.Values)
+            {
+                CancelTimeout(attempt);
+            }
+            HostRecoveries.Clear();
+            PeerRecoveryRequests.Clear();
+            OfflinePlayers.Clear();
         }
     }
 
@@ -355,17 +406,19 @@ internal static class RelayRejoinCoordinator
         }
     }
 
-    private static void SendHostSnapshot(NetHostGameService host, ulong peerId)
+    private static void SendHostSnapshot(ulong peerId, HostRecovery attempt)
     {
-        try
+        lock (Sync)
         {
-            RunState? state = RunManager.Instance.DebugOnlyGetState();
-            if (state == null)
+            if (!OwnsHostRecovery(peerId, attempt))
             {
-                SendFailure(host, peerId, "对局已经结束。");
                 return;
             }
+        }
 
+        try
+        {
+            RunState state = attempt.Run;
             List<RelayMonsterResumeState> monsters = new();
             int ordinal = 0;
             foreach (Creature creature in state.Players
@@ -410,7 +463,7 @@ internal static class RelayRejoinCoordinator
             if (combat != null && CombatManager.Instance.IsInProgress)
             {
                 (nextCombatCardId, combatCardIds, combatCardFingerprint) =
-                    RelayStateRestorer.CaptureCombatCardState(state);
+                    RelayStateRestorer.CaptureCombatCardState(state.Players);
             }
             List<RelayPlayerRewardsResumeState> rewards =
                 RelayRewardRestorer.CaptureActiveRewards();
@@ -455,33 +508,32 @@ internal static class RelayRejoinCoordinator
                 null).checksum;
             lock (Sync)
             {
-                HostExpectedChecksums[peerId] = checksum;
-                HostRoomFingerprints[peerId] = roomState.fingerprint;
+                if (!OwnsHostRecovery(peerId, attempt))
+                {
+                    return;
+                }
+                attempt.Snapshot = new ExpectedSnapshot(
+                    message.runStartTime, checksum, roomState.fingerprint);
             }
-            host.SendMessage(message, peerId);
+            attempt.Host.SendMessage(message, peerId);
         }
         catch (Exception error)
         {
             RelayLog.Error($"生成中途恢复快照失败：{error}");
-            SendFailure(host, peerId, error.Message);
+            SendFailure(peerId, attempt, error.Message);
         }
     }
 
     private static void SendFailure(
-        NetHostGameService host,
         ulong peerId,
+        HostRecovery attempt,
         string detail)
     {
-        lock (Sync)
+        if (!TryFinishHostRecovery(peerId, attempt))
         {
-            HostExpectedChecksums.Remove(peerId);
-            HostRoomFingerprints.Remove(peerId);
-            if (HostTimeouts.Remove(peerId, out CancellationTokenSource? timeout))
-            {
-                timeout.Cancel();
-                timeout.Dispose();
-            }
+            return;
         }
+        NetHostGameService host = attempt.Host;
         SendResumeStateIfIdle(host, "恢复失败，已取消等待");
         host.SendMessage(new RelayRunResumeReadyMessage
         {
@@ -507,7 +559,7 @@ internal static class RelayRejoinCoordinator
         bool idle;
         lock (Sync)
         {
-            idle = HostTimeouts.Count == 0 && HostExpectedChecksums.Count == 0;
+            idle = HostRecoveries.Count == 0;
         }
         if (!idle)
         {
@@ -528,14 +580,40 @@ internal static class RelayRejoinCoordinator
         RelayRejoinPause.Reset();
     }
 
-    private static async Task TimeoutHostRecoveryAsync(
-        NetHostGameService host,
-        ulong peerId,
-        CancellationTokenSource timeout)
+    private static bool IsCurrentRun(HostRecovery attempt) =>
+        ReferenceEquals(RunManager.Instance.DebugOnlyGetState(), attempt.Run) &&
+        ReferenceEquals(RunManager.Instance.NetService, attempt.Host);
+
+    private static bool OwnsHostRecovery(ulong peerId, HostRecovery attempt) =>
+        HostRecoveries.TryGetValue(peerId, out HostRecovery? current) &&
+        ReferenceEquals(current, attempt) &&
+        IsCurrentRun(attempt);
+
+    private static bool TryFinishHostRecovery(ulong peerId, HostRecovery attempt)
+    {
+        lock (Sync)
+        {
+            if (!OwnsHostRecovery(peerId, attempt))
+            {
+                return false;
+            }
+            HostRecoveries.Remove(peerId);
+            CancelTimeout(attempt);
+            return true;
+        }
+    }
+
+    private static void CancelTimeout(HostRecovery attempt)
+    {
+        attempt.Timeout.Cancel();
+        attempt.Timeout.Dispose();
+    }
+
+    private static async Task TimeoutHostRecoveryAsync(ulong peerId, HostRecovery attempt)
     {
         try
         {
-            await Task.Delay(TimeSpan.FromSeconds(20), timeout.Token);
+            await Task.Delay(TimeSpan.FromSeconds(20), attempt.Timeout.Token);
         }
         catch (OperationCanceledException)
         {
@@ -546,15 +624,11 @@ internal static class RelayRejoinCoordinator
         {
             Callable.From(() =>
             {
-                lock (Sync)
+                if (!TryFinishHostRecovery(peerId, attempt))
                 {
-                    if (!HostTimeouts.Remove(peerId))
-                    {
-                        return;
-                    }
-                    HostExpectedChecksums.Remove(peerId);
-                    HostRoomFingerprints.Remove(peerId);
+                    return;
                 }
+                NetHostGameService host = attempt.Host;
                 RelayLog.Warn($"玩家 {peerId} 中途恢复超时。");
                 SendResumeStateIfIdle(host, "掉线玩家恢复超时");
                 try
@@ -576,8 +650,19 @@ internal static class RelayRejoinPause
 {
     private static readonly object Sync = new();
     private static bool _owned;
-    private static bool _applied;
-    private static bool _wasPaused;
+    private static ActionExecutor? _executor;
+    private static bool _resumeExecutor;
+
+    public static bool IsActive
+    {
+        get
+        {
+            lock (Sync)
+            {
+                return _owned;
+            }
+        }
+    }
 
     public static void Set(bool paused)
     {
@@ -593,32 +678,23 @@ internal static class RelayRejoinPause
             }
             else if (_owned)
             {
-                if (_applied && !_wasPaused)
+                if (_resumeExecutor &&
+                    _executor is { } executor &&
+                    ReferenceEquals(executor, RunManager.Instance.ActionExecutor))
                 {
-                    TrySetPausedLocked(false);
+                    executor.Unpause();
                 }
                 _owned = false;
-                _applied = false;
-                _wasPaused = false;
+                _executor = null;
+                _resumeExecutor = false;
+            }
+            else
+            {
+                return;
             }
         }
 
-        try
-        {
-            Callable.From(() =>
-            {
-                NGame? game = NGame.Instance;
-                if (game == null || !GodotObject.IsInstanceValid(game))
-                {
-                    return;
-                }
-                game.TimeoutOverlay.ProcessMode = Node.ProcessModeEnum.Always;
-                game.TimeoutOverlay.Visible = paused;
-            }).CallDeferred();
-        }
-        catch
-        {
-        }
+        RelayNetworkPause.ScheduleApply();
     }
 
     public static void ApplyPendingPause()
@@ -636,48 +712,36 @@ internal static class RelayRejoinPause
 
     private static void TryApplyPauseLocked()
     {
-        if (_applied)
+        if (RunManager.Instance.ActionExecutor is not { } executor)
         {
+            // The pause can arrive before the client has rebuilt its Run.
             return;
         }
-        try
+
+        if (!ReferenceEquals(_executor, executor))
         {
-            RunManager runManager = RunManager.Instance;
-            if (runManager.ActionExecutor == null)
-            {
-                return;
-            }
-            _wasPaused = runManager.ActionExecutor.IsPaused;
-            runManager.ActionExecutor.Pause();
-            _applied = true;
+            _executor = executor;
+            _resumeExecutor = !executor.IsPaused;
         }
-        catch
+        if (!executor.IsPaused)
         {
-            // A rejoin can receive the pause message before the rebuilt run has
-            // installed its action executor. AttachRunHandlers retries it.
+            executor.Pause();
         }
     }
 
-    private static void TrySetPausedLocked(bool paused)
+    public static void ResumeRestoredPlayPhase()
     {
-        try
+        lock (Sync)
         {
-            RunManager runManager = RunManager.Instance;
-            if (runManager.ActionExecutor == null)
+            if (_owned)
             {
-                return;
-            }
-            if (paused)
-            {
-                runManager.ActionExecutor.Pause();
+                TryApplyPauseLocked();
+                _resumeExecutor = true;
             }
             else
             {
-                runManager.ActionExecutor.Unpause();
+                RunManager.Instance.ActionExecutor.Unpause();
             }
-        }
-        catch
-        {
         }
     }
 }
@@ -690,6 +754,17 @@ internal static class RelayRejoinCoordinatorPatches
         private static void Postfix(RunManager __instance)
         {
             RelayRejoinCoordinator.AttachRunHandlers(__instance);
+        }
+    }
+
+    [HarmonyPatch(typeof(RunManager), "CleanUp")]
+    private static class DetachRunHandlersPatch
+    {
+        private static void Prefix(RunManager __instance)
+        {
+            RelayRejoinLocationCompatibility.Disarm(__instance.RunLocationTargetedBuffer);
+            RelayRejoinCoordinator.DetachRunHandlers();
+            RelayRejoinPause.Reset();
         }
     }
 
@@ -710,18 +785,25 @@ internal static class RelayRejoinCoordinatorPatches
     [HarmonyPatch(typeof(RunLobby), "HandleClientRejoinRequestMessage")]
     private static class HostRejoinRequestedPatch
     {
-        private static void Prefix(RunLobby __instance, ulong senderId)
+        private static bool Prefix(RunLobby __instance, ulong senderId, out bool __state)
         {
+            __state = false;
             if (!RelayRejoinPolicy.Enabled)
             {
-                return;
+                return true;
             }
+            if (!RelayRejoinCoordinator.TryRegisterHostRecoveryRequest(senderId))
+            {
+                return false;
+            }
+            __state = true;
             __instance.Players.RemoveAll(player => player.id == senderId);
+            return true;
         }
 
-        private static void Postfix(ulong senderId)
+        private static void Postfix(ulong senderId, bool __state)
         {
-            if (RelayRejoinPolicy.Enabled)
+            if (__state)
             {
                 RelayRejoinCoordinator.BeginHostResume(senderId);
             }

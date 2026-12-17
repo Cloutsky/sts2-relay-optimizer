@@ -79,7 +79,6 @@ internal static class RelaySaveSlots
                     : slot.Name;
             RelaySavedSlot updated = slot with { Name = name };
             resolved.Add(updated);
-            RelayNameDirectory.Register(updated.NetId, updated.Name);
         }
 
         if (startTime.HasValue)
@@ -132,7 +131,6 @@ internal static class RelaySaveSlots
                 player.CharacterId?.Entry ?? "UNKNOWN",
                 isHost);
             slots.Add(slot);
-            RelayNameDirectory.Register(slot.NetId, slot.Name);
             if (!isHost)
             {
                 RelaySteamNames.RequestInformation(player.NetId);
@@ -159,7 +157,6 @@ internal static class RelaySaveSlots
             _pending = slots;
             _pendingStartTime = run.StartTime;
         }
-        RelayNameDirectory.Register(1, RelayConfig.EffectiveNickname);
         Record(run.StartTime, slots, 1);
     }
 

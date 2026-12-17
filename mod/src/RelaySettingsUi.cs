@@ -380,7 +380,7 @@ internal static class RelaySettingsUi
                 port,
                 CancellationToken.None);
             status.Text = result.Message;
-            status.Modulate = result.ControlReachable && result.DataReachable
+            status.Modulate = result.DirectoryReachable
                 ? new Color(0.55f, 1f, 0.55f)
                 : new Color(1f, 0.55f, 0.45f);
         }

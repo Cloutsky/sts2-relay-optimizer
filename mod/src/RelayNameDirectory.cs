@@ -3,36 +3,22 @@ using System.Globalization;
 
 namespace Sts2RelayOptimizer;
 
-internal static class RelayNameDirectory
+internal sealed class RelayNameDirectory
 {
-    private static readonly ConcurrentDictionary<ulong, string> Names = new();
-    private static int _activeSessions;
+    private static RelayNameDirectory? _active;
+    private readonly ConcurrentDictionary<ulong, string> _names = new();
 
-    public static bool HasActiveSession => Volatile.Read(ref _activeSessions) > 0;
-
-    public static void BeginSession(ulong localNetId, string localName)
+    public static RelayNameDirectory BeginSession(ulong localNetId, string localName)
     {
-        Register(localNetId, localName);
-        Interlocked.Increment(ref _activeSessions);
+        RelayNameDirectory directory = new();
+        directory.Register(localNetId, localName);
+        Volatile.Write(ref _active, directory);
+        return directory;
     }
 
-    public static void EndSession()
-    {
-        while (true)
-        {
-            int current = Volatile.Read(ref _activeSessions);
-            if (current <= 0 ||
-                Interlocked.CompareExchange(
-                    ref _activeSessions,
-                    current - 1,
-                    current) == current)
-            {
-                return;
-            }
-        }
-    }
+    public void EndSession() => Interlocked.CompareExchange(ref _active, null, this);
 
-    public static void Register(ulong netId, string? name)
+    public void Register(ulong netId, string? name)
     {
         string sanitized = RelayConfig.SanitizeNickname(name);
         if (netId == 0 ||
@@ -44,10 +30,22 @@ internal static class RelayNameDirectory
         {
             return;
         }
-        Names[netId] = sanitized;
+        _names[netId] = sanitized;
     }
 
-    public static bool TryGet(ulong netId, out string name) =>
-        Names.TryGetValue(netId, out name!);
+    public void ApplyRoster(IEnumerable<RelayPlayerInfo> players)
+    {
+        foreach (RelayPlayerInfo player in players)
+        {
+            Register(player.NetId, player.Name);
+        }
+    }
+
+    public static bool TryGet(ulong netId, out string name)
+    {
+        name = string.Empty;
+        return Volatile.Read(ref _active) is { } directory &&
+            directory._names.TryGetValue(netId, out name!);
+    }
 }
 

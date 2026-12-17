@@ -270,6 +270,9 @@ try
     Type treasureSynchronizerType = game.GetType(
         "MegaCrit.Sts2.Core.Multiplayer.Game.TreasureRoomRelicSynchronizer",
         throwOnError: true)!;
+    Type locationBufferType = game.GetType(
+        "MegaCrit.Sts2.Core.Multiplayer.Game.RunLocationTargetedMessageBuffer",
+        throwOnError: true)!;
     Type eventSynchronizerType = game.GetType(
         "MegaCrit.Sts2.Core.Multiplayer.Game.EventSynchronizer",
         throwOnError: true)!;
@@ -287,6 +290,12 @@ try
         throwOnError: true)!;
     Type peerVersionInfoType = game.GetType(
         "MegaCrit.Sts2.Core.Multiplayer.PeerVersionInfo",
+        throwOnError: true)!;
+    Type steamInitializerType = game.GetType(
+        "MegaCrit.Sts2.Core.Platform.Steam.SteamInitializer",
+        throwOnError: true)!;
+    Type commandLineHelperType = game.GetType(
+        "MegaCrit.Sts2.Core.Helpers.CommandLineHelper",
         throwOnError: true)!;
     bool forcedEndTurnPatched = patchedMethods.Any(method =>
         method.DeclaringType == playerCmdType &&
@@ -310,6 +319,9 @@ try
     bool runInitializationPatched = patchedMethods.Any(method =>
         method.DeclaringType == runManagerType &&
         method.Name == "InitializeShared");
+    bool runCleanupPatched = patchedMethods.Any(method =>
+        method.DeclaringType == runManagerType &&
+        method.Name == "CleanUp");
     bool roomRestorePatched =
         patchedMethods.Any(method =>
             method.DeclaringType == abstractRoomType &&
@@ -323,6 +335,19 @@ try
         patchedMethods.Any(method =>
             method.DeclaringType == treasureSynchronizerType &&
             method.Name == "BeginRelicPicking");
+    bool rejoinLocationCompatibilityPatched =
+        patchedMethods.Any(method =>
+            method.DeclaringType == locationBufferType &&
+            method.Name == "OnLocationChanged") &&
+        locationBufferType.GetField(
+            "_visitedLocations",
+            BindingFlags.Instance | BindingFlags.NonPublic) != null &&
+        mod.GetType(
+            "Sts2RelayOptimizer.RelayRejoinLocationCompatibility",
+            throwOnError: false)?.GetMethod(
+                "Arm",
+                BindingFlags.Static | BindingFlags.NonPublic |
+                    BindingFlags.Public) != null;
     bool recoveryStateSchema =
         combatManagerType.GetField(
             "_turnState",
@@ -399,6 +424,46 @@ try
         patchedMethods.Any(method =>
             method.DeclaringType == peerVersionInfoType &&
             method.Name == "LocalDefault");
+    bool nonSteamHostPlatformPatched =
+        patchedMethods.Any(method =>
+            method.DeclaringType == steamInitializerType &&
+            method.Name == "get_Initialized") &&
+        patchedMethods.Any(method =>
+            method.DeclaringType == commandLineHelperType &&
+            method.Name == "HasArg");
+    Type relayPatchesType = mod.GetType(
+        "Sts2RelayOptimizer.RelayPatches",
+        throwOnError: true)!;
+    MethodInfo? resolveHostPlatform = relayPatchesType.GetMethod(
+        "ResolveHostPlatform",
+        BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+    MethodInfo? shouldSuppressFastMp = relayPatchesType.GetMethod(
+        "ShouldSuppressFastMp",
+        BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+    bool nonSteamHostSelection =
+        resolveHostPlatform != null &&
+        shouldSuppressFastMp != null &&
+        (bool)resolveHostPlatform.Invoke(
+            null,
+            new object[] { false, true, true })! &&
+        !(bool)resolveHostPlatform.Invoke(
+            null,
+            new object[] { false, true, false })! &&
+        !(bool)resolveHostPlatform.Invoke(
+            null,
+            new object[] { false, false, true })! &&
+        (bool)resolveHostPlatform.Invoke(
+            null,
+            new object[] { true, false, false })! &&
+        (bool)shouldSuppressFastMp.Invoke(
+            null,
+            new object[] { "fastmp", true, true })! &&
+        !(bool)shouldSuppressFastMp.Invoke(
+            null,
+            new object[] { "fastmp", true, false })! &&
+        !(bool)shouldSuppressFastMp.Invoke(
+            null,
+            new object[] { "other", true, true })!;
     Type relayNameDirectoryType = mod.GetType(
         "Sts2RelayOptimizer.RelayNameDirectory",
         throwOnError: true)!;
@@ -413,7 +478,9 @@ try
         throwOnError: true)!;
     MethodInfo registerRelayName = relayNameDirectoryType.GetMethod(
         "Register",
-        BindingFlags.Static | BindingFlags.Public)!;
+        BindingFlags.Instance | BindingFlags.Public)!;
+    MethodInfo beginRelayNames = relayNameDirectoryType.GetMethod("BeginSession")!;
+    MethodInfo endRelayNames = relayNameDirectoryType.GetMethod("EndSession")!;
     MethodInfo tryGetRelayName = relayNameDirectoryType.GetMethod(
         "TryGet",
         BindingFlags.Static | BindingFlags.Public)!;
@@ -421,19 +488,58 @@ try
         "GetPlayerNameRaw",
         BindingFlags.Static | BindingFlags.Public)!;
     object platformNone = Enum.Parse(platformType, "None");
-    registerRelayName.Invoke(null, new object[] { 999UL, "Named Client" });
+    object oldNames = beginRelayNames.Invoke(null, new object[] { 1UL, "Previous Host" })!;
+    object activeNames = beginRelayNames.Invoke(null, new object[] { 1UL, "Active Host" })!;
+    endRelayNames.Invoke(oldNames, null);
+    registerRelayName.Invoke(activeNames, new object[] { 999UL, "Named Client" });
     string namedPlayer = (string)getRawPlayerName.Invoke(
         null,
         new[] { platformNone, (object)999UL })!;
     registerRelayName.Invoke(
-        null,
+        activeNames,
         new object[] { 998UL, "998" });
     object?[] numericNameArguments = { 998UL, string.Empty };
     bool numericNameRejected =
         !(bool)tryGetRelayName.Invoke(null, numericNameArguments)!;
+    Type relayApiType = mod.GetType("Sts2RelayOptimizer.RelayApi", throwOnError: true)!;
+    Type relayRoomType = mod.GetType("Sts2RelayOptimizer.RelayRoomInfo", throwOnError: true)!;
+    Type catalogType = mod.GetType("Sts2RelayOptimizer.RelayRoomCatalog", throwOnError: true)!;
+    Array rooms = Array.CreateInstance(relayRoomType, 2);
+    foreach ((int index, string room, string hostName) in new[]
+             { (0, "room-a", "First Host"), (1, "room-b", "Second Host") })
+    {
+        using System.Text.Json.JsonDocument roomJson = System.Text.Json.JsonDocument.Parse(
+            $$"""{"roomId":"{{room}}","hostName":"{{hostName}}","joinable":true,"players":[{"netId":"1","name":"{{hostName}}"}]}""");
+        rooms.SetValue(relayApiType.GetMethod("ParseRoom")!.Invoke(
+            null, new object[] { roomJson.RootElement }), index);
+    }
+    MethodInfo replaceNameTestCatalog = catalogType.GetMethod("Replace")!;
+    replaceNameTestCatalog.Invoke(null, new object[] { rooms });
+    object?[] roomAId = { "room-a", 0UL };
+    object?[] roomBId = { "room-b", 0UL };
+    MethodInfo getNameTestDisplayId = catalogType.GetMethod("TryGetDisplayId")!;
+    bool bothRoomsListed = (bool)getNameTestDisplayId.Invoke(null, roomAId)! &&
+        (bool)getNameTestDisplayId.Invoke(null, roomBId)!;
+    object?[] roomAName = { roomAId[1], null };
+    object?[] roomBName = { roomBId[1], null };
+    MethodInfo getNameTestDisplayName = catalogType.GetMethod("TryGetDisplayName")!;
+    bool separateDirectoryNames = bothRoomsListed &&
+        (bool)getNameTestDisplayName.Invoke(null, roomAName)! &&
+        (bool)getNameTestDisplayName.Invoke(null, roomBName)! &&
+        ((string)roomAName[1]!).Contains("First Host") &&
+        ((string)roomBName[1]!).Contains("Second Host");
+    object?[] hostNameArguments = { 1UL, null };
+    bool activeHostUnchanged = (bool)tryGetRelayName.Invoke(null, hostNameArguments)! &&
+        (string?)hostNameArguments[1] == "Active Host";
+    replaceNameTestCatalog.Invoke(null, new object[] { Array.CreateInstance(relayRoomType, 0) });
+    endRelayNames.Invoke(activeNames, null);
     bool nameDirectoryHealthy =
         namedPlayer == "Named Client" &&
-        numericNameRejected;
+        numericNameRejected &&
+        separateDirectoryNames &&
+        activeHostUnchanged &&
+        !(bool)getNameTestDisplayName.Invoke(null, roomAName)! &&
+        !(bool)tryGetRelayName.Invoke(null, hostNameArguments)!;
     string relayJoinTitle = (string)resolveJoinTitle.Invoke(
         null,
         new object[] { true, "zhs" })!;
@@ -818,12 +924,103 @@ try
                 resumeMessageType.GetField("room")!
                     .GetValue(deserialized))! == "room-fingerprint";
 
+    var shopPlayersField = roomStateType.GetField("shopPlayers")!;
+    Type modelIdCache = game.GetType(
+        "MegaCrit.Sts2.Core.Multiplayer.Serialization.ModelIdSerializationCache",
+        throwOnError: true)!;
+    const BindingFlags cacheFields = BindingFlags.Static | BindingFlags.NonPublic;
+    // The probe runs without game startup. Seed the one model ID used here.
+    var modelEntries = (System.Collections.IDictionary)modelIdCache
+        .GetField("_entryNameToNetIdMap", cacheFields)!.GetValue(null)!;
+    modelEntries["STRIKE_IRONCLAD"] = 0;
+    modelIdCache.GetProperty("EntryIdBitSize")!.SetValue(null, 1);
+    modelIdCache.GetField("_initialized", cacheFields)!.SetValue(null, true);
+    Type shopPlayerType = shopPlayersField.FieldType.GetGenericArguments()[0];
+    var shopEntriesField = shopPlayerType.GetField("entries")!;
+    Type shopEntryType = shopEntriesField.FieldType.GetGenericArguments()[0];
+    var shopCardField = shopEntryType.GetField("card")!;
+    Type shopCardType = shopCardField.FieldType;
+    var cardIdProperty = shopCardType.GetProperty("Id")!;
+    var upgradeProperty = shopCardType.GetProperty("CurrentUpgradeLevel")!;
+    object shopCardId = Activator.CreateInstance(cardIdProperty.PropertyType, "CARD", "STRIKE_IRONCLAD")!;
+    MethodInfo serializeShopInventory = mod.GetType(
+        "Sts2RelayOptimizer.RelayStateRestorer", throwOnError: true)!
+        .GetMethod("SerializeShopInventory", BindingFlags.Static | BindingFlags.NonPublic)!;
+
+    byte[] CaptureShopCard(int upgradeLevel)
+    {
+        object card = Activator.CreateInstance(shopCardType)!;
+        cardIdProperty.SetValue(card, shopCardId);
+        upgradeProperty.SetValue(card, upgradeLevel);
+        object entry = Activator.CreateInstance(shopEntryType)!;
+        shopEntryType.GetField("hasCard")!.SetValue(entry, true);
+        shopCardField.SetValue(entry, card);
+        var entries = (System.Collections.IList)Activator.CreateInstance(shopEntriesField.FieldType)!;
+        entries.Add(entry);
+        object inventory = Activator.CreateInstance(shopPlayerType)!;
+        shopEntriesField.SetValue(inventory, entries);
+        var inventories = (System.Collections.IList)Activator.CreateInstance(shopPlayersField.FieldType)!;
+        inventories.Add(inventory);
+        shopPlayersField.SetValue(roomState, inventories);
+        return (byte[])serializeShopInventory.Invoke(null, new[] { roomState })!;
+    }
+
+    byte[] unupgradedShopCard = CaptureShopCard(0);
+    bool shopCardReadback =
+        unupgradedShopCard.SequenceEqual(CaptureShopCard(0)) &&
+        !unupgradedShopCard.SequenceEqual(CaptureShopCard(1));
+    modelIdCache.GetMethod("ResetForTest", BindingFlags.Static | BindingFlags.Public |
+        BindingFlags.NonPublic)!.Invoke(null, null);
+
     Type webSocketHostType = mod.GetType(
         "Sts2RelayOptimizer.WebSocketNetHost",
         throwOnError: true)!;
     Type relayDataSocketType = mod.GetType(
         "Sts2RelayOptimizer.RelayDataSocket",
         throwOnError: true)!;
+    const BindingFlags FrameMethods = BindingFlags.Static | BindingFlags.NonPublic;
+    MethodInfo encodeClientFrame = relayDataSocketType.GetMethod("EncodeClientFrame", FrameMethods)!;
+    MethodInfo encodeTargetFrame = relayDataSocketType.GetMethod("EncodeTargetFrame", FrameMethods)!;
+    MethodInfo parseDataFrame = relayDataSocketType.GetMethod("ParseFrame", FrameMethods)!;
+    MethodInfo parseDataEvent = relayDataSocketType.GetMethod("ParseEvent", FrameMethods)!;
+    object reliable = Enum.Parse(encodeClientFrame.GetParameters()[2].ParameterType, "Reliable");
+    byte[] framePayload = { 0xCA, 0xFE };
+    byte[] encodedClient = (byte[])encodeClientFrame.Invoke(
+        null, new object[] { framePayload, framePayload.Length, reliable, 7 })!;
+    byte[] encodedTarget = (byte[])encodeTargetFrame.Invoke(
+        null, new object[] { 0x0102030405060708UL, framePayload, framePayload.Length, reliable, 7 })!;
+    object? decodedFrame = parseDataFrame.Invoke(null, new object[] { encodedTarget });
+    bool dataFrameContract =
+        encodedClient.SequenceEqual(Convert.FromHexString("0200000007CAFE")) &&
+        encodedTarget.SequenceEqual(Convert.FromHexString("01020304050607080200000007CAFE")) &&
+        decodedFrame != null &&
+        ((byte[])decodedFrame.GetType().GetProperty("Payload")!.GetValue(decodedFrame)!)
+            .SequenceEqual(framePayload) &&
+        parseDataFrame.Invoke(null, new object[] { encodedTarget[..12] }) == null;
+    bool inboundQueueBudget = ProbeInboundQueue(mod, decodedFrame!, reliable);
+    const string testConnectionId = "7af13476-45e5-41e1-b6eb-c93586a83e95";
+    object connectedEvent = parseDataEvent.Invoke(null, new object[]
+    {
+        System.Text.Encoding.UTF8.GetBytes(
+            $$"""{"event":"peer_connected","netId":"4242","connectionId":"{{testConnectionId}}"}""")
+    })!;
+    object legacyConnectedEvent = parseDataEvent.Invoke(null, new object[]
+    {
+        """{"event":"peer_connected","netId":"4242"}"""u8.ToArray()
+    })!;
+    PropertyInfo eventConnectionId = connectedEvent.GetType().GetProperty("ConnectionId")!;
+    bool peerConnectionIdSupported =
+        (string?)eventConnectionId.GetValue(connectedEvent) == testConnectionId &&
+        string.IsNullOrEmpty((string?)eventConnectionId.GetValue(legacyConnectedEvent));
+    Type recoveryCoordinator = mod.GetType("Sts2RelayOptimizer.RelayRejoinCoordinator", true)!;
+    MethodInfo registerRecovery = recoveryCoordinator.GetMethod("TryRegisterHostRecoveryRequest")!;
+    MethodInfo resetPeerRecovery = recoveryCoordinator.GetMethod("ResetHostPeerRecovery")!;
+    object[] peer = { 4242UL };
+    bool recoveryRequestDeduplicated =
+        (bool)registerRecovery.Invoke(null, peer)! && !(bool)registerRecovery.Invoke(null, peer)!;
+    resetPeerRecovery.Invoke(null, peer);
+    recoveryRequestDeduplicated &= (bool)registerRecovery.Invoke(null, peer)!;
+    resetPeerRecovery.Invoke(null, peer);
     object relayDataSocket = Activator.CreateInstance(
         relayDataSocketType,
         BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public,
@@ -1025,14 +1222,18 @@ try
         $"running-join={runningJoinPatched}; " +
         $"rejoin-snapshot={rejoinSnapshotPatched}; " +
         $"run-lobby-rejoin={runLobbyRejoinPatched}; " +
+        $"recovery-request-deduplicated={recoveryRequestDeduplicated}; " +
         $"run-init={runInitializationPatched}; " +
+        $"run-cleanup={runCleanupPatched}; " +
         $"room-restore={roomRestorePatched}; " +
+        $"rejoin-location-compatibility={rejoinLocationCompatibilityPatched}; " +
         $"recovery-state-schema={recoveryStateSchema}; " +
         $"event-state-schema={eventStateSchema}; " +
         $"recovery-runtime-schema={recoveryRuntimeSchema}; " +
         $"save-identity-patched={saveIdentityPatched}; " +
         $"save-identity-schema={saveIdentitySchema}; " +
         $"non-gameplay-classification={nonGameplayClassificationPatched}; " +
+        $"non-steam-relay-host={nonSteamHostPlatformPatched && nonSteamHostSelection}; " +
         $"name-directory={nameDirectoryHealthy}; " +
         $"join-title-restore={joinTitleRestored}; " +
         $"room-reconnect-policy={roomReconnectPolicy}; " +
@@ -1041,9 +1242,12 @@ try
         $"rich-presence-grouping={richPresenceGrouping}; " +
         $"combat-card-id-schema={combatCardIdSchema}; " +
         $"room-state-schema={roomStateSchema}; " +
+        $"shop-card-readback={shopCardReadback}; " +
         $"resume-message={resumeMessageSchema && resumeRoundTrip}; " +
         $"host-close-preserves-data={hostClosePreservesData}; " +
-        $"transport-disconnect-contracts={transportDisconnectContracts}");
+        $"transport-disconnect-contracts={transportDisconnectContracts}; " +
+        $"data-frame-contract={dataFrameContract}; inbound-queue-budget={inboundQueueBudget}; " +
+        $"peer-connection-id={peerConnectionIdSupported}");
     return patchedMethods.Length > 0 &&
         forcedEndTurnPatched &&
         endTurnStatePatched &&
@@ -1052,14 +1256,19 @@ try
         runningJoinPatched &&
         rejoinSnapshotPatched &&
         runLobbyRejoinPatched &&
+        recoveryRequestDeduplicated &&
         runInitializationPatched &&
+        runCleanupPatched &&
         roomRestorePatched &&
+        rejoinLocationCompatibilityPatched &&
         recoveryStateSchema &&
         eventStateSchema &&
         recoveryRuntimeSchema &&
         saveIdentityPatched &&
         saveIdentitySchema &&
         nonGameplayClassificationPatched &&
+        nonSteamHostPlatformPatched &&
+        nonSteamHostSelection &&
         nameDirectoryHealthy &&
         joinTitleRestored &&
         roomReconnectPolicy &&
@@ -1069,10 +1278,14 @@ try
         richPresenceGrouping &&
         combatCardIdSchema &&
         roomStateSchema &&
+        shopCardReadback &&
         resumeMessageSchema &&
         resumeRoundTrip &&
         hostClosePreservesData &&
-        transportDisconnectContracts
+        transportDisconnectContracts &&
+        dataFrameContract &&
+        inboundQueueBudget &&
+        peerConnectionIdSupported
         ? 0
         : 1;
 }
@@ -1080,6 +1293,62 @@ catch (Exception error)
 {
     Console.Error.WriteLine(error);
     return 1;
+}
+
+static bool ProbeInboundQueue(Assembly mod, object frame, object reliable)
+{
+    Type queueType = mod.GetType("Sts2RelayOptimizer.RelayInboundQueue", throwOnError: true)!;
+    MethodInfo enqueue = queueType.GetMethod("Enqueue")!;
+    MethodInfo dequeue = queueType.GetMethod("TryDequeue")!;
+    Type messageType = frame.GetType();
+    Type kindType = messageType.GetProperty("Kind")!.PropertyType;
+    object close = Activator.CreateInstance(messageType, Enum.Parse(kindType, "Closed"),
+        0UL, reliable, 0, Array.Empty<byte>(), string.Empty)!;
+    object large = Activator.CreateInstance(messageType, Enum.Parse(kindType, "Data"),
+        1UL, reliable, 0, new byte[40 * 1024 * 1024], string.Empty)!;
+
+    bool Rejects(object queue, object message)
+    {
+        try
+        {
+            enqueue.Invoke(queue, new[] { message });
+            return false;
+        }
+        catch (TargetInvocationException error) when (error.InnerException is IOException)
+        {
+            return true;
+        }
+    }
+
+    bool Dequeues(object queue, object expected)
+    {
+        object?[] args = { null };
+        return (bool)dequeue.Invoke(queue, args)! && Equals(args[0], expected);
+    }
+
+    object byBytes = Activator.CreateInstance(queueType)!;
+    enqueue.Invoke(byBytes, new[] { large });
+    bool bytesLimited = Rejects(byBytes, large) && Dequeues(byBytes, large);
+    enqueue.Invoke(byBytes, new[] { large });
+    bool capacityRestored = Dequeues(byBytes, large);
+
+    object byCount = Activator.CreateInstance(queueType)!;
+    for (int i = 0; i < 4096; i++)
+    {
+        enqueue.Invoke(byCount, new[] { frame });
+    }
+    bool countLimited = Rejects(byCount, frame);
+    enqueue.Invoke(byCount, new[] { close });
+    enqueue.Invoke(byCount, new[] { close });
+    for (int i = 0; i < 4096; i++)
+    {
+        if (!Dequeues(byCount, frame))
+        {
+            return false;
+        }
+    }
+    return bytesLimited && capacityRestored && countLimited && Dequeues(byCount, close) &&
+        !(bool)dequeue.Invoke(byCount, new object?[] { null })!;
 }
 
 class ProbeDispatchProxy : DispatchProxy
