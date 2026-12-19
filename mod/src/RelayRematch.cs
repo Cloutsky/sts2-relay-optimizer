@@ -23,6 +23,7 @@ internal sealed class RelayRematch
     private readonly GameMode _mode;
     private readonly bool _custom;
     private readonly Button _button;
+    private readonly Label? _buttonLabel;
     private readonly Dictionary<ulong, TextureRect> _portraits = new();
     private readonly CancellationTokenSource _lifetime = new();
     private bool? _pendingVote;
@@ -69,12 +70,14 @@ internal sealed class RelayRematch
         _mode = run.GameMode;
         _custom = run.IsCustomGame;
         _mainMenuButton = screen.GetNode<NReturnToMainMenuButton>("%MainMenuButton");
+        Texture2D? rewardSkipTexture = ReadRewardSkipTexture();
+        bool rewardSkipStyle = rewardSkipTexture != null;
         HBoxContainer row = new() { Alignment = BoxContainer.AlignmentMode.End };
         screen.GetNode<Control>("%Ui").AddChild(row);
         row.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.BottomRight);
-        row.OffsetLeft = -640;
+        row.OffsetLeft = rewardSkipStyle ? -800 : -640;
         row.OffsetRight = -44;
-        row.OffsetTop = -164;
+        row.OffsetTop = rewardSkipStyle ? -216 : -164;
         row.OffsetBottom = -108;
         row.AddThemeConstantOverride("separation", 10);
 
@@ -86,6 +89,7 @@ internal sealed class RelayRematch
                 CustomMinimumSize = new Vector2(46, 46),
                 ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
                 StretchMode = TextureRect.StretchModeEnum.KeepAspectCentered,
+                SizeFlagsVertical = Control.SizeFlags.ShrinkCenter,
                 Visible = false
             };
             row.AddChild(icon);
@@ -93,16 +97,28 @@ internal sealed class RelayRematch
         }
         _button = RelaySettingsUi.MakeButton("rematch.button");
         _button.Name = "RelayRematchButton";
-        _button.Icon = _mainMenuButton.GetNodeOrNull<TextureRect>("Image")?.Texture;
-        _button.ExpandIcon = true;
-        _button.AddThemeConstantOverride("icon_max_width", 42);
+        if (rewardSkipStyle)
+        {
+            ApplyRewardSkipStyle(_button, rewardSkipTexture!);
+            _buttonLabel = CreateRewardSkipLabel();
+            _button.AddChild(_buttonLabel);
+            _buttonLabel.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect);
+            _buttonLabel.OffsetLeft = 46;
+            _buttonLabel.OffsetRight = -44;
+        }
+        else
+        {
+            _button.Icon = _mainMenuButton.GetNodeOrNull<TextureRect>("Image")?.Texture;
+            _button.ExpandIcon = true;
+            _button.AddThemeConstantOverride("icon_max_width", 42);
+            RelayText.ApplyFont(_button);
+        }
         _button.Hide();
-        RelayText.ApplyFont(_button);
         row.AddChild(_button);
         _button.Pressed += () =>
         {
             _pendingVote = !_voted;
-            _button.Disabled = true;
+            SetButtonDisabled(true);
             _ = TaskHelper.RunSafely(PollAsync());
         };
 
@@ -143,9 +159,9 @@ internal sealed class RelayRematch
                     {
                         portrait.Visible = votes.Contains(id);
                     }
-                    _button.Text = RelayText.Get(_voted ? "rematch.withdraw" : "rematch.button");
+                    SetButtonText(_voted ? "rematch.withdraw" : "rematch.button");
                     _button.Show();
-                    _button.Disabled = _pendingVote.HasValue;
+                    SetButtonDisabled(_pendingVote.HasValue);
                     break;
                 case "closed":
                     foreach (TextureRect portrait in _portraits.Values)
@@ -153,14 +169,14 @@ internal sealed class RelayRematch
                         portrait.Hide();
                     }
                     _finished = true;
-                    _button.Text = RelayText.Get("rematch.button");
+                    SetButtonText("rematch.button");
                     _button.TooltipText = RelayText.Get("rematch.left");
-                    _button.Disabled = true;
+                    SetButtonDisabled(true);
                     _button.Show();
                     break;
                 case "committed":
                     _finished = true;
-                    _button.Disabled = true;
+                    SetButtonDisabled(true);
                     await OpenNextLobbyAsync();
                     break;
             }
@@ -173,12 +189,98 @@ internal sealed class RelayRematch
         {
             if (!_lifetime.IsCancellationRequested && _button.Visible)
             {
-                _button.Disabled = true;
+                SetButtonDisabled(true);
             }
         }
         finally
         {
             _polling = false;
+        }
+    }
+
+    private static Texture2D? ReadRewardSkipTexture()
+    {
+        if (ResourceLoader.Load<PackedScene>("res://scenes/ui/proceed_button.tscn")?
+                .Instantiate() is not Control scene)
+        {
+            return null;
+        }
+        try
+        {
+            return scene.GetNodeOrNull<TextureRect>("Image")?.Texture;
+        }
+        finally
+        {
+            scene.Free();
+        }
+    }
+
+    private static void ApplyRewardSkipStyle(Button button, Texture2D texture)
+    {
+        button.Text = string.Empty;
+        button.Icon = texture;
+        button.ExpandIcon = true;
+        button.IconAlignment = HorizontalAlignment.Center;
+        button.VerticalIconAlignment = VerticalAlignment.Center;
+        button.CustomMinimumSize = new Vector2(269, 108);
+        StyleBoxEmpty transparent = new();
+        foreach (string state in new[] { "normal", "hover", "pressed", "disabled", "focus" })
+        {
+            button.AddThemeStyleboxOverride(state, transparent);
+        }
+        button.AddThemeColorOverride("icon_normal_color", Colors.White);
+        button.AddThemeColorOverride("icon_hover_color", Colors.White);
+        button.AddThemeColorOverride("icon_focus_color", Colors.White);
+        button.AddThemeColorOverride("icon_pressed_color", new Color(0.78f, 0.78f, 0.78f));
+        button.AddThemeColorOverride("icon_hover_pressed_color", new Color(0.78f, 0.78f, 0.78f));
+        button.AddThemeColorOverride("icon_disabled_color", new Color(0.55f, 0.55f, 0.55f, 0.78f));
+    }
+
+    private static Label CreateRewardSkipLabel()
+    {
+        Label label = new()
+        {
+            Text = RelayText.Get("rematch.button"),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            MouseFilter = Control.MouseFilterEnum.Ignore
+        };
+        Font? font = ResourceLoader.Load<Font>("res://themes/kreon_bold_glyph_space_one.tres");
+        if (font != null)
+        {
+            label.AddThemeFontOverride("font", font);
+        }
+        RelayText.ApplyFont(label);
+        label.AddThemeFontSizeOverride("font_size", 34);
+        label.AddThemeColorOverride("font_color", new Color(1f, 0.964706f, 0.886275f));
+        label.AddThemeColorOverride("font_shadow_color", new Color(0f, 0f, 0f, 0.12549f));
+        label.AddThemeColorOverride("font_outline_color", new Color(0.34f, 0.06154f, 0.0306f));
+        label.AddThemeConstantOverride("shadow_offset_x", 3);
+        label.AddThemeConstantOverride("shadow_offset_y", 2);
+        label.AddThemeConstantOverride("outline_size", 12);
+        label.AddThemeConstantOverride("shadow_outline_size", 12);
+        return label;
+    }
+
+    private void SetButtonText(string key)
+    {
+        string text = RelayText.Get(key);
+        if (_buttonLabel != null)
+        {
+            _buttonLabel.Text = text;
+        }
+        else
+        {
+            _button.Text = text;
+        }
+    }
+
+    private void SetButtonDisabled(bool disabled)
+    {
+        _button.Disabled = disabled;
+        if (_buttonLabel != null)
+        {
+            _buttonLabel.Modulate = disabled ? new Color(0.55f, 0.55f, 0.55f, 0.78f) : Colors.White;
         }
     }
 

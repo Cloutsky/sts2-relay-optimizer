@@ -21,7 +21,7 @@ internal static class RelayText
             ["settings.enable_relay"] = "Use a custom relay server",
             ["settings.enable_rejoin"] = "In-run reconnection (experimental)",
             ["settings.settlement_order"] = "Show combat settlement order",
-            ["settings.settlement_order.help"] = "Number the player portraits in the game's settlement order. During extra turns, highlight the players taking that turn.",
+            ["settings.settlement_order.help"] = "Show each player's settlement number at the far left of their row. During extra turns, highlight the players taking that turn.",
             ["settings.rejoin.help"] =
                 "Also available on Steam. On a relay server, everyone in the room must enable it. Changes apply the next time you host or join.",
             ["settings.host_label"] = "Server IP or domain",
@@ -173,7 +173,7 @@ internal static class RelayText
             ["settings.enable_relay"] = "使用自定义服务器",
             ["settings.enable_rejoin"] = "局内断线重连（实验性）",
             ["settings.settlement_order"] = "显示战斗结算顺序",
-            ["settings.settlement_order.help"] = "按原版结算顺序在玩家头像旁标号。额外回合会高亮参与结算的玩家。",
+            ["settings.settlement_order.help"] = "在每名玩家列表的最左侧显示原版结算顺序编号。额外回合会高亮参与结算的玩家。",
             ["settings.rejoin.help"] =
                 "也适用于 Steam 联机。使用中转服务器时，房间内所有人都需开启。更改后，下次创建或加入房间时生效。",
             ["settings.host_label"] = "服务器 IP 或域名",
@@ -315,7 +315,7 @@ internal static class RelayText
             ["settings.enable_relay"] = "使用自訂伺服器",
             ["settings.enable_rejoin"] = "遊戲中斷線重連（實驗性）",
             ["settings.settlement_order"] = "顯示戰鬥結算順序",
-            ["settings.settlement_order.help"] = "依原版結算順序在玩家頭像旁標號。額外回合會醒目標示參與結算的玩家。",
+            ["settings.settlement_order.help"] = "在每名玩家列表的最左側顯示原版結算順序編號。額外回合會醒目標示參與結算的玩家。",
             ["settings.rejoin.help"] =
                 "也適用於 Steam 連線。使用中繼伺服器時，房間內所有玩家都須開啟。變更會在下次建立或加入房間時生效。",
             ["settings.host_label"] = "伺服器 IP 或網域",

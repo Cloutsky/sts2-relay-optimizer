@@ -700,7 +700,7 @@ internal sealed class RelayClientInitializer : IClientConnectionInitializer
     private readonly string _nickname;
     private readonly string? _rejoinToken;
     private readonly RelayGuestReturn? _returnRun;
-    private readonly Action<JsonElement>? _lobbyPreview;
+    private readonly Action<JsonElement, RelayLobbyEndpoint>? _lobbyPreview;
     private readonly RelayLobbyEndpoint? _rematchOrigin;
 
     public RelayClientInitializer(
@@ -709,7 +709,7 @@ internal sealed class RelayClientInitializer : IClientConnectionInitializer
         string nickname,
         string? rejoinToken,
         RelayGuestReturn? returnRun = null,
-        Action<JsonElement>? lobbyPreview = null,
+        Action<JsonElement, RelayLobbyEndpoint>? lobbyPreview = null,
         RelayLobbyEndpoint? rematchOrigin = null)
     {
         _room = room;
@@ -888,7 +888,7 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
         string nickname,
         string? rejoinToken,
         RelayGuestReturn? returnRun,
-        Action<JsonElement>? lobbyPreview,
+        Action<JsonElement, RelayLobbyEndpoint>? lobbyPreview,
         RelayLobbyEndpoint? rematchOrigin,
         CancellationToken cancellationToken)
     {
@@ -922,7 +922,7 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
         string nickname,
         string? rejoinToken,
         string? returnKey,
-        Action<JsonElement>? lobbyPreview,
+        Action<JsonElement, RelayLobbyEndpoint>? lobbyPreview,
         string? rematchToken,
         CancellationToken cancellationToken)
     {
@@ -967,11 +967,6 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
         RelayApi.EnsureOk(response);
         _clientToken = RelayApi.ReadString(response, "clientToken");
         _rejoinToken = RelayApi.ReadString(response, "rejoinToken");
-        if (!cancellationToken.IsCancellationRequested && lobbyPreview != null &&
-            response.TryGetProperty("lobbyPreview", out JsonElement preview) && preview.ValueKind == JsonValueKind.Array)
-        {
-            lobbyPreview(preview);
-        }
         _returnKey = RelayApi.ReadString(response, "returnKey");
         string controlToken = RelayApi.ReadString(response, "controlToken");
         RelayRejoinStore.Remember(
@@ -1007,6 +1002,12 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
             "/ws/data",
             controlToken);
         _control.StartReceiving();
+        if (!cancellationToken.IsCancellationRequested && lobbyPreview != null &&
+            response.TryGetProperty("lobbyPreview", out JsonElement preview) &&
+            preview.ValueKind == JsonValueKind.Array)
+        {
+            lobbyPreview(preview, LobbyEndpoint);
+        }
     }
 
     private void HandleControlEvent(JsonElement element)

@@ -71,6 +71,10 @@ $multiControl = $null
 $multiHostData = $null
 $multiClients = @()
 $multiReplacement = $null
+$reminderHostControl = $null
+$reminderClientControl = $null
+$reminderHostData = $null
+$reminderClientData = $null
 
 function Invoke-Control([hashtable]$Body) {
     $json = $Body | ConvertTo-Json -Depth 20 -Compress
@@ -109,6 +113,25 @@ function Receive-WithTimeout($Socket, [byte[]]$Buffer, [int]$Milliseconds) {
     finally {
         $timeout.Dispose()
     }
+}
+
+function Receive-UntilEvent($Socket, [byte[]]$Buffer, [string]$EventName, [int]$Milliseconds) {
+    $deadline = [DateTime]::UtcNow.AddMilliseconds($Milliseconds)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $remaining = [Math]::Max(1, [int]($deadline - [DateTime]::UtcNow).TotalMilliseconds)
+        $message = Receive-WithTimeout $Socket $Buffer $remaining
+        if ($message.Result.MessageType -eq [Net.WebSockets.WebSocketMessageType]::Close) {
+            throw "WebSocket closed while waiting for event $EventName."
+        }
+        if ($message.Result.MessageType -ne [Net.WebSockets.WebSocketMessageType]::Text) {
+            continue
+        }
+        $parsedEvent = $message.Text | ConvertFrom-Json
+        if ($parsedEvent.event -eq $EventName) {
+            return $message
+        }
+    }
+    throw "Timed out waiting for WebSocket event $EventName."
 }
 
 function Write-BeUInt64([byte[]]$Buffer, [int]$Offset, [uint64]$Value) {
@@ -1446,7 +1469,153 @@ try {
         throw "Four-player room close failed: $($multiClosed.error)"
     }
 
-    $passMessage = 'PASS: protocol-4 enforcement, request-size limits, HTTP control, idempotent join and rejoin, duplicate NetId rejection, room-level reconnect negotiation, room discovery, saved slots, private rejoin credential rotation, four-player concurrent relay, stale-session isolation, connection-scoped disconnect'
+    $reminderRoom = Invoke-Control @{
+        action = 'create_room'
+        protocol = 4
+        roomName = 'Lobby Reminder'
+        nickname = 'Reminder Host'
+        netId = '1'
+        maxPlayers = 4
+        modVersion = '1.4.0'
+        featureVersion = 'smoke-lobby-tools'
+        reconnectEnabled = $true
+    }
+    if (-not $reminderRoom.ok) {
+        throw "Lobby reminder room creation failed: $($reminderRoom.error)"
+    }
+    $reminderHostData = [Net.WebSockets.ClientWebSocket]::new()
+    $null = $reminderHostData.ConnectAsync(
+        [Uri]"ws://127.0.0.1:$Port/ws/data?token=$($reminderRoom.controlToken)",
+        $socketToken).GetAwaiter().GetResult()
+    $reminderHostReady = $false
+    for ($i = 0; $i -lt 30; $i++) {
+        $reminderList = Invoke-Control @{ action = 'list_rooms'; protocol = 4 }
+        $reminderEntry = @($reminderList.rooms | Where-Object roomId -eq $reminderRoom.roomId)
+        if ($reminderEntry.Count -eq 1 -and $reminderEntry[0].joinable) {
+            $reminderHostReady = $true
+            break
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    if (-not $reminderHostReady) {
+        throw 'Lobby reminder room did not become joinable.'
+    }
+    $reminderJoin = Invoke-Control @{
+        action = 'join_room'
+        protocol = 4
+        roomId = $reminderRoom.roomId
+        nickname = 'Reminder Client'
+        netId = '880000000000000001'
+        modVersion = '1.4.0'
+        featureVersion = 'smoke-lobby-tools'
+        reconnectEnabled = $true
+    }
+    if (-not $reminderJoin.ok) {
+        throw "Lobby reminder client join failed: $($reminderJoin.error)"
+    }
+    $reminderClientData = [Net.WebSockets.ClientWebSocket]::new()
+    $null = $reminderClientData.ConnectAsync(
+        [Uri]"ws://127.0.0.1:$Port/ws/data?token=$($reminderJoin.controlToken)",
+        $socketToken).GetAwaiter().GetResult()
+    $null = Receive-UntilEvent $reminderClientData $buffer 'data_ready' 3000
+    $null = Receive-UntilEvent $reminderHostData $buffer 'peer_connected' 3000
+    $reminderHostControl = [Net.WebSockets.ClientWebSocket]::new()
+    $null = $reminderHostControl.ConnectAsync(
+        [Uri]"ws://127.0.0.1:$Port/ws/control?token=$($reminderRoom.controlToken)",
+        $socketToken).GetAwaiter().GetResult()
+    $reminderClientControl = [Net.WebSockets.ClientWebSocket]::new()
+    $null = $reminderClientControl.ConnectAsync(
+        [Uri]"ws://127.0.0.1:$Port/ws/control?token=$($reminderJoin.controlToken)",
+        $socketToken).GetAwaiter().GetResult()
+
+    $modListBeforeRegistration = Invoke-Control @{
+        action = 'lobby_tools'
+        roomId = $reminderRoom.roomId
+        hostToken = $reminderRoom.hostToken
+        includeMods = $true
+    }
+    $unregisteredHost = @($modListBeforeRegistration.players | Where-Object name -eq 'Reminder Host')
+    if (-not $modListBeforeRegistration.ok -or
+        $unregisteredHost.Count -ne 1 -or $null -ne $unregisteredHost[0].mods) {
+        throw 'Unregistered lobby member did not expose an unavailable mod list.'
+    }
+    $hostLobbyMods = Invoke-Control @{
+        action = 'lobby_tools'
+        roomId = $reminderRoom.roomId
+        hostToken = $reminderRoom.hostToken
+        includeMods = $true
+        mods = @(
+            @{
+                id = 'reminder-host-mod'
+                name = 'Reminder Host Mod'
+                version = '1.0.0'
+                kind = 1
+                workshopId = '12345'
+            }
+        )
+    }
+    $hostList = @($hostLobbyMods.players | Where-Object name -eq 'Reminder Host')
+    $clientListBeforeRegistration = @($hostLobbyMods.players | Where-Object name -eq 'Reminder Client')
+    if (-not $hostLobbyMods.ok -or $hostList.Count -ne 1 -or
+        @($hostList[0].mods).Count -ne 1 -or $hostList[0].mods[0].id -ne 'reminder-host-mod' -or
+        $clientListBeforeRegistration.Count -ne 1 -or $null -ne $clientListBeforeRegistration[0].mods) {
+        throw 'Host mod registration or the pending peer list was not returned correctly.'
+    }
+    $clientLobbyMods = Invoke-Control @{
+        action = 'lobby_tools'
+        roomId = $reminderRoom.roomId
+        clientToken = $reminderJoin.clientToken
+        includeMods = $true
+        mods = @(
+            @{
+                id = 'reminder-client-mod'
+                name = 'Reminder Client Mod'
+                version = '2.0.0'
+                kind = 2
+                workshopId = '67890'
+            }
+        )
+    }
+    $registeredHost = @($clientLobbyMods.players | Where-Object name -eq 'Reminder Host')
+    $registeredClient = @($clientLobbyMods.players | Where-Object name -eq 'Reminder Client')
+    if (-not $clientLobbyMods.ok -or $registeredHost.Count -ne 1 -or $registeredClient.Count -ne 1 -or
+        @($registeredHost[0].mods).Count -ne 1 -or $registeredHost[0].mods[0].id -ne 'reminder-host-mod' -or
+        @($registeredClient[0].mods).Count -ne 1 -or $registeredClient[0].mods[0].id -ne 'reminder-client-mod') {
+        throw 'Lobby mod lists were not available to the peer after both players registered.'
+    }
+
+    $hostReminder = Invoke-Control @{
+        action = 'lobby_tools'
+        roomId = $reminderRoom.roomId
+        hostToken = $reminderRoom.hostToken
+        remind = $true
+    }
+    if (-not $hostReminder.ok -or -not $hostReminder.featuresEnabled -or -not $hostReminder.canRemind) {
+        throw "Host could not use lobby reminder: $($hostReminder | ConvertTo-Json -Compress)"
+    }
+    $null = Receive-UntilEvent $reminderHostControl $buffer 'lobby_reminder' 3000
+    $null = Receive-UntilEvent $reminderClientControl $buffer 'lobby_reminder' 3000
+
+    $clientReminder = Invoke-Control @{
+        action = 'lobby_tools'
+        roomId = $reminderRoom.roomId
+        clientToken = $reminderJoin.clientToken
+        remind = $true
+    }
+    if (-not $clientReminder.ok -or -not $clientReminder.featuresEnabled -or -not $clientReminder.canRemind) {
+        throw "Client could not use lobby reminder: $($clientReminder | ConvertTo-Json -Compress)"
+    }
+    $null = Receive-UntilEvent $reminderHostControl $buffer 'lobby_reminder' 3000
+    $null = Receive-UntilEvent $reminderClientControl $buffer 'lobby_reminder' 3000
+    $reminderClosed = Invoke-Control @{
+        action = 'close_room'
+        hostToken = $reminderRoom.hostToken
+    }
+    if (-not $reminderClosed.ok) {
+        throw "Lobby reminder room close failed: $($reminderClosed.error)"
+    }
+
+    $passMessage = 'PASS: protocol-4 enforcement, request-size limits, HTTP control, idempotent join and rejoin, duplicate NetId rejection, room-level reconnect negotiation, room discovery, saved slots, private rejoin credential rotation, four-player concurrent relay, host/client lobby mod lists and reminders, stale-session isolation, connection-scoped disconnect'
     if (-not $SkipIdleRetentionTest) {
         $passMessage += ', connected-idle retention'
     }
@@ -1456,7 +1625,7 @@ try {
     $passMessage += ', post-leave stale-session rejection, expiry notification, host-expiry cleanup, started-room privacy, WebSocket control, control cleanup, and room close succeeded.'
 } finally {
     $closeTimeout = [Threading.CancellationTokenSource]::new(3000)
-    foreach ($activeSocket in @($control, $hostData, $clientData, $replacementData, $clientControl, $expiryControl, $expiryHostData, $idleControl, $idleHostData, $idleClientData, $isolationControl, $isolationHostData, $healthyClientData, $staleControl, $staleHostData, $staleClientData, $expiredControl, $expiredHostData, $expiredClientData, $multiControl, $multiHostData, $multiReplacement) + $multiClients) {
+    foreach ($activeSocket in @($control, $hostData, $clientData, $replacementData, $clientControl, $expiryControl, $expiryHostData, $idleControl, $idleHostData, $idleClientData, $isolationControl, $isolationHostData, $healthyClientData, $staleControl, $staleHostData, $staleClientData, $expiredControl, $expiredHostData, $expiredClientData, $multiControl, $multiHostData, $multiReplacement, $reminderHostControl, $reminderClientControl, $reminderHostData, $reminderClientData) + $multiClients) {
         if (-not $activeSocket) {
             continue
         }

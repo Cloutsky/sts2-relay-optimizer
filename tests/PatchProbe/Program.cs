@@ -1220,6 +1220,23 @@ try
         clientDisconnectNotifiesLocally &&
         disconnectReasonClassification &&
         runtimeReleasedAfterDisconnect;
+    bool lobbyReminderScreensPatched =
+        patchedMethods.Any(method =>
+            method.DeclaringType?.FullName ==
+                "MegaCrit.Sts2.Core.Nodes.Screens.CharacterSelect.NCharacterSelectScreen" &&
+            method.Name == "InitializeMultiplayerAsHost") &&
+        patchedMethods.Any(method =>
+            method.DeclaringType?.FullName ==
+                "MegaCrit.Sts2.Core.Nodes.Screens.CharacterSelect.NCharacterSelectScreen" &&
+            method.Name == "InitializeMultiplayerAsClient") &&
+        patchedMethods.Any(method =>
+            method.DeclaringType?.FullName ==
+                "MegaCrit.Sts2.Core.Nodes.Screens.CharacterSelect.NMultiplayerLoadGameScreen" &&
+            method.Name == "InitializeAsHost") &&
+        patchedMethods.Any(method =>
+            method.DeclaringType?.FullName ==
+                "MegaCrit.Sts2.Core.Nodes.Screens.CharacterSelect.NMultiplayerLoadGameScreen" &&
+            method.Name == "InitializeAsClient");
 
     Console.WriteLine(
         $"PASS: mod assembly loaded against sts2 {game.GetName().Version}; " +
@@ -1255,7 +1272,8 @@ try
         $"host-close-preserves-data={hostClosePreservesData}; " +
         $"transport-disconnect-contracts={transportDisconnectContracts}; " +
         $"data-frame-contract={dataFrameContract}; inbound-queue-budget={inboundQueueBudget}; " +
-        $"peer-connection-id={peerConnectionIdSupported}");
+        $"peer-connection-id={peerConnectionIdSupported}; " +
+        $"lobby-reminder-screens={lobbyReminderScreensPatched}");
     return patchedMethods.Length > 0 &&
         forcedEndTurnPatched &&
         endTurnStatePatched &&
@@ -1293,7 +1311,8 @@ try
         transportDisconnectContracts &&
         dataFrameContract &&
         inboundQueueBudget &&
-        peerConnectionIdSupported
+        peerConnectionIdSupported &&
+        lobbyReminderScreensPatched
         ? 0
         : 1;
 }

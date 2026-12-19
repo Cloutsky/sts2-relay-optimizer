@@ -11,6 +11,9 @@ namespace Sts2RelayOptimizer;
 internal static class RelaySettlementOrder
 {
     private const string BadgeName = "RelaySettlementOrder";
+    private const float BadgeSize = 31;
+    private const float BadgeTop = 20;
+    private const float RowLeadingGutter = 36;
 
     private sealed record Badge(PanelContainer Frame, Label Number);
 
@@ -36,8 +39,7 @@ internal static class RelaySettlementOrder
         Dictionary<ulong, Badge> badges = new();
         foreach (NMultiplayerPlayerState row in container.GetChildren().OfType<NMultiplayerPlayerState>())
         {
-            TextureRect? portrait = row.GetNodeOrNull<TextureRect>("%CharacterIcon");
-            if (portrait == null || portrait.HasNode(BadgeName))
+            if (row.HasNode(BadgeName))
             {
                 continue;
             }
@@ -49,12 +51,11 @@ internal static class RelaySettlementOrder
                 Visible = false,
                 ZIndex = 2
             };
-            portrait.AddChild(frame);
-            frame.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.BottomRight);
-            frame.OffsetLeft = -24;
-            frame.OffsetTop = -26;
-            frame.OffsetRight = 7;
-            frame.OffsetBottom = 5;
+            row.AddChild(frame);
+            frame.OffsetLeft = 0;
+            frame.OffsetTop = BadgeTop;
+            frame.OffsetRight = BadgeSize;
+            frame.OffsetBottom = BadgeTop + BadgeSize;
             Label number = new()
             {
                 HorizontalAlignment = HorizontalAlignment.Center,
@@ -62,8 +63,23 @@ internal static class RelaySettlementOrder
                 MouseFilter = Control.MouseFilterEnum.Ignore
             };
             number.AddThemeFontSizeOverride("font_size", 19);
-            RelayText.ApplyFont(number);
+            ApplySansSerifFont(number);
             frame.AddChild(number);
+
+            // The native row starts its portrait at x=14. Reserve a leading gutter
+            // so the outer-left order badge never covers any native player content.
+            Control[] nativeContent =
+            {
+                row.GetNode<Control>("%CharacterIcon"),
+                row.GetNode<Control>("TopInfoContainer"),
+                row.GetNode<Control>("%HealthBar")
+            };
+            foreach (Control content in nativeContent)
+            {
+                content.Position += Vector2.Right * RowLeadingGutter;
+            }
+            // Let the native reticle and hitbox widen to include the shifted row.
+            row.CallDeferred("UpdateSelectionReticleWidth");
             badges[row.Player.NetId] = new Badge(frame, number);
         }
 
@@ -132,6 +148,20 @@ internal static class RelaySettlementOrder
                         : extraPlayers.Count > 0 ? new Color("aba59b") : new Color("f2e2c3");
                 }
             }
+        }
+    }
+
+    private static void ApplySansSerifFont(Label number)
+    {
+        Font? font = ResourceLoader.Load<Font>(
+            "res://themes/fonts/zhs/noto_sans_mono_cjksc_regular_shared.tres");
+        if (font != null)
+        {
+            number.AddThemeFontOverride("font", font);
+        }
+        else
+        {
+            RelayText.ApplyFont(number);
         }
     }
 
