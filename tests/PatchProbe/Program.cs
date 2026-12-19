@@ -586,6 +586,12 @@ try
             "settings.button",
             Array.Empty<object>()
         })!;
+    string traditionalSettingsText = (string)getLocalizedText.Invoke(
+        null,
+        new object[] { "zht", "settings.button", Array.Empty<object>() })!;
+    string fallbackSettingsText = (string)getLocalizedText.Invoke(
+        null,
+        new object[] { "jpn", "settings.button", Array.Empty<object>() })!;
     Type fontManagerType = game.GetType(
         "MegaCrit.Sts2.Core.Localization.Fonts.FontManager",
         throwOnError: true)!;
@@ -595,6 +601,8 @@ try
     bool localizationAndFont =
         englishSettingsText == "Relay Settings" &&
         chineseSettingsText == "联机优化设置" &&
+        traditionalSettingsText == "連線最佳化設定" &&
+        fallbackSettingsText == englishSettingsText &&
         (bool)needsFontSubstitution.Invoke(null, new object[] { "zhs" })!;
     MethodInfo safeMessage = relayTextType.GetMethod(
         "SafeMessageForLanguage",

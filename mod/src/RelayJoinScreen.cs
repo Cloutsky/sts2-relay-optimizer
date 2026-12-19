@@ -139,8 +139,7 @@ internal static class RelayJoinScreen
                 return;
             }
             ulong netId = selectedNetId.Value;
-            string localName = RelaySteamNames.LocalNickname ??
-                RelayConfig.EffectiveNickname;
+            string localName = RelayConfig.EffectiveNickname;
             string? rejoinToken =
                 room.ReconnectEnabled &&
                 RelayConfig.ReconnectEnabled &&
@@ -156,7 +155,8 @@ internal static class RelayJoinScreen
                 room,
                 netId,
                 localName,
-                rejoinToken);
+                rejoinToken,
+                lobbyPreview: room.Started ? null : RelayLobbyTools.PrepareJoinPreview(screen));
             await screen.JoinGameAsync(initializer);
         }
         catch (Exception error)
@@ -185,7 +185,7 @@ internal static class RelayJoinScreen
 
         if (room.SavedSlots.Count == 0)
         {
-            return RelayConfig.GetOrCreateClientNetId();
+            return RelaySaveIdentity.GetLocalSteamPlayerId() ?? RelayConfig.GetOrCreateClientNetId();
         }
 
         IReadOnlyList<RelaySavedSlot> candidates = room.SavedSlots
@@ -221,11 +221,26 @@ internal static class RelayJoinScreen
             }
         }
 
-        string nickname = RelaySteamNames.LocalNickname ??
-            RelayConfig.EffectiveNickname;
+        if (RelayConfig.TryGetClientNetId(out ulong relayId) &&
+            candidates.Any(slot => slot.NetId == relayId))
+        {
+            return relayId;
+        }
+
+        string nickname = RelayConfig.EffectiveNickname;
         List<RelaySavedSlot> nameMatches = candidates
             .Where(slot => string.Equals(slot.Name, nickname, StringComparison.OrdinalIgnoreCase))
             .ToList();
+        if (nameMatches.Count == 0 && RelaySteamNames.LocalNickname is { } steamName)
+        {
+            nameMatches = candidates
+                .Where(slot => string.Equals(slot.Name, steamName, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (nameMatches.Count > 0)
+            {
+                nickname = steamName;
+            }
+        }
         if (nameMatches.Count == 1)
         {
             return nameMatches[0].NetId;
@@ -255,7 +270,9 @@ internal static class RelayJoinScreen
         CancellationToken cancellationToken)
     {
         IReadOnlyDictionary<ulong, string> names = await RelaySteamNames.ResolveAsync(
-            rooms.SelectMany(room => room.SavedSlots).Select(slot => slot.NetId),
+            rooms.SelectMany(room => room.SavedSlots)
+                .Where(slot => RelaySaveSlots.IsMissingPlayerName(slot.Name, slot.NetId))
+                .Select(slot => slot.NetId),
             cancellationToken);
         if (names.Count == 0)
         {
@@ -264,13 +281,9 @@ internal static class RelayJoinScreen
 
         return rooms.Select(room => room with
         {
-            Players = room.Players
-                .Select(player => names.TryGetValue(player.NetId, out string? name)
-                    ? player with { Name = name }
-                    : player)
-                .ToList(),
             SavedSlots = room.SavedSlots
-                .Select(slot => names.TryGetValue(slot.NetId, out string? name)
+                .Select(slot => RelaySaveSlots.IsMissingPlayerName(slot.Name, slot.NetId) &&
+                                names.TryGetValue(slot.NetId, out string? name)
                     ? slot with { Name = name }
                     : slot)
                 .ToList()

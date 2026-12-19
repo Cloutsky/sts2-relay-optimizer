@@ -32,4 +32,5 @@ if ($Suite -in 'Server', 'All') {
     if ($LASTEXITCODE -ne 0) { throw 'Server build failed.' }
 
     & (Join-Path $PSScriptRoot 'RelaySmoke.ps1') -Port $Port -CheckDataSessionCleanup -LogDirectory $LogDirectory
+    & (Join-Path $PSScriptRoot 'RelayReturnSmoke.ps1') -Port $Port
 }

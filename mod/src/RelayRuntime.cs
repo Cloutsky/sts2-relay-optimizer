@@ -198,12 +198,17 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
     private readonly int _serverPort;
     private readonly string _nickname;
     private readonly NetHostGameService _netService;
+    private readonly RelayLobbyEndpoint? _rematchOrigin;
+    internal static readonly AsyncLocal<RelayLobbyEndpoint?> RematchOrigin = new();
     private readonly CancellationTokenSource _cts = new();
     private RelayControlConnection? _control;
     private RelayDataSocket? _data;
     private WebSocketNetHost? _transport;
     private string _roomId = string.Empty;
     private string _hostToken = string.Empty;
+    private string _returnHostKey = string.Empty;
+    private Task? _registerReturnRun;
+    private Task? _finishReturnRun;
     private Task? _stateTask;
     private int _disposed;
     private int _lobbyClosed;
@@ -216,12 +221,14 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
         string serverHost,
         int serverPort,
         string nickname,
-        NetHostGameService netService)
+        NetHostGameService netService,
+        RelayLobbyEndpoint? rematchOrigin = null)
     {
         _serverHost = serverHost;
         _serverPort = serverPort;
         _nickname = nickname;
         _netService = netService;
+        _rematchOrigin = rematchOrigin;
     }
 
     public static RelayHostRuntime? Active => _active;
@@ -249,15 +256,18 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
                 await _active.DisposeAsync();
             }
 
+            RelayLobbyEndpoint? rematchOrigin = RematchOrigin.Value;
             RelayHostRuntime runtime = new(
-                RelayConfig.ServerHost,
-                RelayConfig.ServerPort,
+                rematchOrigin?.Host ?? RelayConfig.ServerHost,
+                rematchOrigin?.Port ?? RelayConfig.ServerPort,
                 RelayConfig.EffectiveNickname,
-                netService);
+                netService,
+                rematchOrigin);
             try
             {
                 await runtime.InitializeAsync(maxPlayers);
                 _active = runtime;
+                RelayReturnStore.ForgetGuest();
                 RelayLog.Info(
                     $"房主 WebSocket 房间已发布：{runtime._serverHost}:{runtime._serverPort}");
                 return null;
@@ -291,17 +301,21 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
 
     private async Task InitializeAsync(int maxPlayers)
     {
+        long? saveStart = RelaySaveSlots.PendingStartTime;
         IReadOnlyList<RelaySavedSlot> savedSlots =
             await RelaySaveSlots.ConsumePendingResolvedAsync(_cts.Token);
         JsonObject create = new()
         {
             ["action"] = "create_room",
+            ["returnSupported"] = true,
+            ["returnAvailability"] = true,
             ["protocol"] = RelayBuildInfo.ProtocolVersion,
             ["roomName"] = RelayText.Get("room.name", _nickname),
             ["nickname"] = _nickname,
             ["netId"] = "1",
             ["maxPlayers"] = Math.Clamp(maxPlayers, 2, 8),
             ["modVersion"] = RelayBuildInfo.ModVersion,
+            ["featureVersion"] = RelayBuildInfo.FeatureVersion,
             ["reconnectEnabled"] = RelayConfig.ReconnectEnabled,
             ["savedSlots"] = new JsonArray(savedSlots.Select(slot =>
                 (JsonNode)new JsonObject
@@ -312,11 +326,37 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
                     ["isHost"] = slot.IsHost
                 }).ToArray())
         };
-        JsonElement response = await RelayApi.PostControlAsync(
-            _serverHost, _serverPort, create, _cts.Token);
+        if (_rematchOrigin != null)
+        {
+            create["rematchFrom"] = _rematchOrigin.RoomId;
+            create["rematchToken"] = _rematchOrigin.Token;
+        }
+        RelayHostReturn? previous = savedSlots.Count > 0
+            ? RelayReturnStore.FindHost(_serverHost, _serverPort, saveStart)
+            : null;
+        if (previous != null)
+        {
+            create["returnRoomId"] = previous.RoomId;
+            create["returnHostKey"] = previous.Key;
+            create["returnStartTime"] = previous.StartTime.ToString();
+        }
+        JsonElement response;
+        try
+        {
+            response = await RelayApi.PostControlAsync(_serverHost, _serverPort, create, _cts.Token);
+            RelayApi.EnsureOk(response);
+        }
+        catch (RelayServerRejectedException error) when (previous != null && error.Code == "return_missing")
+        {
+            create.Remove("returnRoomId");
+            create.Remove("returnHostKey");
+            create.Remove("returnStartTime");
+            response = await RelayApi.PostControlAsync(_serverHost, _serverPort, create, _cts.Token);
+        }
         RelayApi.EnsureOk(response);
         _roomId = RelayApi.ReadString(response, "roomId");
         _hostToken = RelayApi.ReadString(response, "hostToken");
+        _returnHostKey = RelayApi.ReadString(response, "returnHostKey");
         RelayRejoinPolicy.Set(
             RelayApi.ReadBool(response, "reconnectEnabled"));
         string controlToken = RelayApi.ReadString(response, "controlToken");
@@ -376,9 +416,85 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
         _stateTask = Task.Run(() => StartedStateLoopAsync(_cts.Token));
     }
 
+    internal void RegisterReturnRun(long startTime, IEnumerable<ulong> players)
+    {
+        if (_returnHostKey.Length == 0)
+        {
+            return;
+        }
+        RelayReturnStore.RememberHost(new RelayHostReturn(
+            _serverHost, _serverPort, _roomId, startTime, _returnHostKey));
+        _registerReturnRun = SendReturnHostActionAsync("register_return_run", new JsonObject
+        {
+            ["startTime"] = startTime.ToString(),
+            ["players"] = new JsonArray(players.Select(id => (JsonNode?)JsonValue.Create(id.ToString())).ToArray())
+        });
+    }
+
+    internal void ReturnLobbyReady() =>
+        _ = SendReturnHostActionAsync("return_lobby_ready", new JsonObject());
+
+    internal RelayLobbyEndpoint LobbyEndpoint =>
+        new(_serverHost, _serverPort, _roomId, "hostToken", _hostToken, _control);
+
+    internal void FinishReturnRun()
+    {
+        if (_returnHostKey.Length > 0 && _finishReturnRun == null)
+        {
+            RelayReturnStore.RememberFinished(new RelayFinishedReturn(
+                _serverHost, _serverPort, _roomId, _hostToken));
+            _finishReturnRun = FinishReturnRunAsync();
+        }
+    }
+
+    private async Task FinishReturnRunAsync()
+    {
+        if (_registerReturnRun != null)
+        {
+            await _registerReturnRun;
+        }
+        await RelayReturnStore.FlushFinishedAsync();
+    }
+
+    private async Task SendReturnHostActionAsync(string action, JsonObject request)
+    {
+        if (_returnHostKey.Length == 0)
+        {
+            return;
+        }
+        request["action"] = action;
+        request["roomId"] = _roomId;
+        request["hostToken"] = _hostToken;
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            try
+            {
+                using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(2));
+                JsonElement response = await RelayApi.PostControlAsync(
+                    _serverHost, _serverPort, request, timeout.Token);
+                RelayApi.EnsureOk(response);
+                return;
+            }
+            catch (RelayServerRejectedException error)
+            {
+                RelayLog.Warn($"更新返回房间状态失败 ({action}): {error.Code}");
+                return;
+            }
+            catch (Exception error)
+            {
+                RelayLog.Warn($"更新返回房间状态失败 ({action}): {error.GetType().Name}");
+            }
+        }
+    }
+
     private void HandleControlEvent(JsonElement element)
     {
         string eventName = RelayApi.ReadString(element, "event");
+        if (eventName == "return_probe")
+        {
+            Callable.From(ReportReturnAvailability).CallDeferred();
+            return;
+        }
         if (eventName == "roster")
         {
             _names?.ApplyRoster(RelayApi.ParseRoster(element));
@@ -396,6 +512,21 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
         {
             RelayRejoinPolicy.ApplyState(element);
         }
+    }
+
+    private void ReportReturnAvailability()
+    {
+        RunManager run = RunManager.Instance;
+        if (!ReferenceEquals(_active, this) || !ReferenceEquals(run.NetService, _netService) ||
+            !run.IsInProgress || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+        RelayRecoverySupport support = RelayRecoverySupportEvaluator.Evaluate();
+        _ = SendReturnHostActionAsync("return_availability", new JsonObject
+        {
+            ["availability"] = support.Supported ? "ready" : support.Code
+        });
     }
 
     private async Task StartedStateLoopAsync(CancellationToken cancellationToken)
@@ -505,6 +636,14 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
         {
             return;
         }
+        if (_finishReturnRun != null)
+        {
+            await _finishReturnRun;
+        }
+        else if (_registerReturnRun != null)
+        {
+            await _registerReturnRun;
+        }
         if (!string.IsNullOrWhiteSpace(_hostToken))
         {
             try
@@ -560,17 +699,26 @@ internal sealed class RelayClientInitializer : IClientConnectionInitializer
     private readonly ulong _netId;
     private readonly string _nickname;
     private readonly string? _rejoinToken;
+    private readonly RelayGuestReturn? _returnRun;
+    private readonly Action<JsonElement>? _lobbyPreview;
+    private readonly RelayLobbyEndpoint? _rematchOrigin;
 
     public RelayClientInitializer(
         RelayRoomInfo room,
         ulong netId,
         string nickname,
-        string? rejoinToken)
+        string? rejoinToken,
+        RelayGuestReturn? returnRun = null,
+        Action<JsonElement>? lobbyPreview = null,
+        RelayLobbyEndpoint? rematchOrigin = null)
     {
         _room = room;
         _netId = netId;
         _nickname = nickname;
         _rejoinToken = rejoinToken;
+        _returnRun = returnRun;
+        _lobbyPreview = lobbyPreview;
+        _rematchOrigin = rematchOrigin;
     }
 
     public PlatformType Platform => PlatformType.None;
@@ -591,6 +739,9 @@ internal sealed class RelayClientInitializer : IClientConnectionInitializer
                 _netId,
                 _nickname,
                 _rejoinToken,
+                _returnRun,
+                _lobbyPreview,
+                _rematchOrigin,
                 cancelToken);
             WebSocketNetClient client = new(
                 netService,
@@ -618,8 +769,8 @@ internal sealed class RelayClientInitializer : IClientConnectionInitializer
                 error.Code is "room_closed" or "rejoin_denied")
             {
                 RelayRejoinStore.Forget(
-                    RelayConfig.ServerHost,
-                    RelayConfig.ServerPort,
+                    _returnRun?.Host ?? RelayConfig.ServerHost,
+                    _returnRun?.Port ?? RelayConfig.ServerPort,
                     _room.RoomId,
                     _rejoinToken);
             }
@@ -648,6 +799,8 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
     private RelayDataSocket? _data;
     private string _clientToken = string.Empty;
     private string _rejoinToken = string.Empty;
+    private string _returnKey = string.Empty;
+    private string _hostName = string.Empty;
     private ulong _netId;
     private RelayNameDirectory? _names;
     private int _disposed;
@@ -666,6 +819,25 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
         _data ?? throw new InvalidOperationException("WebSocket 数据连接尚未建立。");
 
     internal string RoomId => _roomId;
+    internal RelayLobbyEndpoint LobbyEndpoint =>
+        new(_serverHost, _serverPort, _roomId, "clientToken", _clientToken, _control);
+    internal bool HasReturnRun { get; private set; }
+    internal bool ReturningLive { get; private set; }
+    internal void EndReturnRun()
+    {
+        HasReturnRun = false;
+        RelayReturnStore.ForgetGuest(_roomId);
+        RelayRejoinStore.Forget(_serverHost, _serverPort, _roomId, _rejoinToken);
+    }
+    internal void RememberRun()
+    {
+        if (_returnKey.Length > 0)
+        {
+            HasReturnRun = true;
+            RelayReturnStore.RememberGuest(new RelayGuestReturn(
+                _serverHost, _serverPort, _roomId, _netId, _hostName, _returnKey));
+        }
+    }
 
     internal async Task LeaveAsync()
     {
@@ -678,7 +850,7 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
                 ["revokeRejoin"] = true
             });
         }
-        RelayRejoinStore.Forget(_serverHost, _serverPort, _roomId);
+        RelayRejoinStore.Forget(_serverHost, _serverPort, _roomId, _rejoinToken);
     }
 
     internal async Task AbortJoinAsync(bool isRejoin)
@@ -715,11 +887,14 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
         ulong netId,
         string nickname,
         string? rejoinToken,
+        RelayGuestReturn? returnRun,
+        Action<JsonElement>? lobbyPreview,
+        RelayLobbyEndpoint? rematchOrigin,
         CancellationToken cancellationToken)
     {
         RelayClientRuntime runtime = new(
-            RelayConfig.ServerHost,
-            RelayConfig.ServerPort,
+            rematchOrigin?.Host ?? returnRun?.Host ?? RelayConfig.ServerHost,
+            rematchOrigin?.Port ?? returnRun?.Port ?? RelayConfig.ServerPort,
             room.RoomId);
         try
         {
@@ -728,6 +903,9 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
                 netId,
                 nickname,
                 rejoinToken,
+                returnRun?.Key,
+                lobbyPreview,
+                rematchOrigin?.Token,
                 cancellationToken);
             return runtime;
         }
@@ -743,9 +921,14 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
         ulong netId,
         string nickname,
         string? rejoinToken,
+        string? returnKey,
+        Action<JsonElement>? lobbyPreview,
+        string? rematchToken,
         CancellationToken cancellationToken)
     {
         _netId = netId;
+        ReturningLive = returnKey != null && !string.IsNullOrEmpty(rejoinToken);
+        _hostName = room.HostName;
         JsonObject join = new()
         {
             ["action"] = "join_room",
@@ -754,10 +937,20 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
             ["nickname"] = nickname,
             ["netId"] = netId.ToString(),
             ["modVersion"] = RelayBuildInfo.ModVersion,
+            ["featureVersion"] = RelayBuildInfo.FeatureVersion,
             ["reconnectEnabled"] = RelayConfig.ReconnectEnabled,
             ["rejoinToken"] = rejoinToken ?? string.Empty,
+            ["lobbyPreview"] = lobbyPreview != null,
             ["joinRequestId"] = Guid.NewGuid().ToString("N")
         };
+        if (returnKey != null)
+        {
+            join["returnKey"] = returnKey;
+        }
+        if (rematchToken != null)
+        {
+            join["rematchToken"] = rematchToken;
+        }
         JsonElement response;
         try
         {
@@ -774,6 +967,12 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
         RelayApi.EnsureOk(response);
         _clientToken = RelayApi.ReadString(response, "clientToken");
         _rejoinToken = RelayApi.ReadString(response, "rejoinToken");
+        if (!cancellationToken.IsCancellationRequested && lobbyPreview != null &&
+            response.TryGetProperty("lobbyPreview", out JsonElement preview) && preview.ValueKind == JsonValueKind.Array)
+        {
+            lobbyPreview(preview);
+        }
+        _returnKey = RelayApi.ReadString(response, "returnKey");
         string controlToken = RelayApi.ReadString(response, "controlToken");
         RelayRejoinStore.Remember(
             _serverHost,
@@ -824,7 +1023,7 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
         }
         else if (eventName == "room_closed")
         {
-            RelayRejoinStore.Forget(_serverHost, _serverPort, _roomId);
+            RelayRejoinStore.Forget(_serverHost, _serverPort, _roomId, _rejoinToken);
             RelayNetworkPause.Reset();
         }
         else if (eventName == "client_expired" &&
@@ -833,7 +1032,7 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
                      out ulong expiredNetId) &&
                  expiredNetId == _netId)
         {
-            RelayRejoinStore.Forget(_serverHost, _serverPort, _roomId);
+            RelayRejoinStore.Forget(_serverHost, _serverPort, _roomId, _rejoinToken);
             _data?.Close("client_expired");
         }
         else if (eventName == "reconnect_state")
@@ -845,7 +1044,7 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
     private void HandleResumeRejected(string message)
     {
         RelayLog.Warn($"玩家控制会话无法恢复：{message}");
-        RelayRejoinStore.Forget(_serverHost, _serverPort, _roomId);
+        RelayRejoinStore.Forget(_serverHost, _serverPort, _roomId, _rejoinToken);
         RelayNetworkPause.Reset();
         _data?.Close("control_resume_rejected");
     }

@@ -29,10 +29,21 @@ internal sealed partial class WebRelayServer
     {
         public required string RoomId { get; init; }
         public required string HostToken { get; init; }
+        public required string ReturnKey { get; init; }
+        public required bool ReturnEnabled { get; init; }
+        public bool ReturnLobbyReady { get; set; }
+        public bool ReturnAvailabilitySupported { get; init; }
+        public bool ReturnFeaturesCaptured { get; set; }
+        public string ReturnAvailability { get; set; } = string.Empty;
+        public DateTime ReturnAvailabilityAt { get; set; }
+        public DateTime ReturnProbeAt { get; set; }
+        public Task? ReturnProbeSend { get; set; }
         public required string RoomName { get; init; }
         public required string HostName { get; init; }
         public required int MaxPlayers { get; init; }
         public required string ModVersion { get; init; }
+        public string FeatureVersion { get; init; } = string.Empty;
+        public Rematch? RematchLobby { get; set; }
         public required List<SavedSlot> SavedSlots { get; init; }
         public required bool HostReconnectEnabled { get; init; }
         public DateTime HostOfflineSince { get; set; } = DateTime.UtcNow;
@@ -41,9 +52,10 @@ internal sealed partial class WebRelayServer
         public bool Started { get; set; }
         public uint NextClientId { get; set; } = 1;
         public List<ClientState> Clients { get; } = new();
+        public LobbyMember HostLobbyMember { get; } = new();
         public bool ReconnectEnabled =>
             HostReconnectEnabled &&
-            Clients.All(client => client.ReconnectEnabled);
+            Clients.All(client => client.ReconnectEnabled && client.FeatureVersion == FeatureVersion);
     }
 
     private sealed record SavedSlot(ulong NetId, string Name, string Character, bool IsHost);
@@ -57,10 +69,12 @@ internal sealed partial class WebRelayServer
         public required string ClientToken { get; init; }
         public required string RejoinToken { get; init; }
         public required bool ReconnectEnabled { get; init; }
+        public string FeatureVersion { get; init; } = string.Empty;
         public JoinAttempt? PendingJoin { get; set; }
         public DateTime OfflineSince { get; set; } = DateTime.UtcNow;
         public ControlSession? Control { get; set; }
         public DataSession? Data { get; set; }
+        public LobbyMember LobbyMember { get; } = new();
     }
 
     private readonly ServerConfigData _config;
@@ -73,9 +87,13 @@ internal sealed partial class WebRelayServer
     private WebApplication? _app;
     private Task? _stateLoop;
 
-    public WebRelayServer(ServerConfigData config)
+    public WebRelayServer(ServerConfigData config, string returnPath)
     {
         _config = config;
+        _returnPath = returnPath;
+        _returnRuns = File.Exists(returnPath)
+            ? JsonSerializer.Deserialize<Dictionary<string, ReturnRun>>(File.ReadAllText(returnPath)) ?? new()
+            : new();
         _bindAddress = System.Net.IPAddress.TryParse(config.BindAddress, out System.Net.IPAddress? parsed)
             ? parsed
             : System.Net.IPAddress.Any;
@@ -243,6 +261,11 @@ internal sealed partial class WebRelayServer
             "leave_room" => LeaveRoom(request),
             "close_room" => await CloseRoomAsync(request),
             "set_started" => SetStarted(request),
+            "return_room_status" => ReturnRoomStatus(request),
+            "register_return_run" or "return_lobby_ready" or "finish_return_run" or "return_availability" =>
+                UpdateReturnRun(request, action),
+            "lobby_tools" => UpdateLobbyTools(request),
+            "rematch" => UpdateRematch(request),
             "ping" => new JsonObject
             {
                 ["ok"] = true,
@@ -794,6 +817,10 @@ internal sealed partial class WebRelayServer
             JsonArray rooms = new();
             foreach (Room room in _roomsById.Values)
             {
+                if (!room.Started && room.RematchLobby is { } rematch && rematch.ExpiresAt > now)
+                {
+                    continue;
+                }
                 ClientState? authorizedRejoin = FindAuthorizedRejoinClient(
                     room,
                     request,
@@ -895,20 +922,59 @@ internal sealed partial class WebRelayServer
             {
                 return Error("服务器房间数量已满", "server_full");
             }
+            string previousId = ReadString(request, "returnRoomId");
+            ReturnRun? previous = null;
+            if (previousId.Length > 0 && !_returnRuns.TryGetValue(previousId, out previous))
+            {
+                return Error("服务器没有原房间记录", "return_missing");
+            }
+            if (previous != null &&
+                (previous.Ended ||
+                 !MatchesReturnKey(ReadString(request, "returnHostKey"), previous.Key) ||
+                 ReadString(request, "returnStartTime") != previous.StartTime.ToString()))
+            {
+                return Error("无法恢复原房间", "return_unavailable");
+            }
+            if (previous != null && _roomsById.ContainsKey(previousId))
+            {
+                return Error("原房间仍在使用中", "return_in_use");
+            }
+            string rematchFrom = ReadString(request, "rematchFrom");
+            Rematch? rematch = null;
+            if (rematchFrom.Length > 0 &&
+                (!TryGetRematch(rematchFrom, out rematch) ||
+                 rematch.HostToken != ReadString(request, "rematchToken") ||
+                 rematch.FeatureVersion != ReadString(request, "featureVersion") || rematch.NextRoom != null))
+            {
+                return Error("无法开启下一局", "rematch_unavailable");
+            }
             room = new Room
             {
-                RoomId = NewToken(24),
+                RoomId = previous != null ? previousId : NewToken(24),
                 HostToken = NewToken(32),
+                ReturnKey = previous?.Key ?? NewToken(32),
+                ReturnEnabled = previous != null || ReadBool(request, "returnSupported"),
+                ReturnAvailabilitySupported = ReadBool(request, "returnAvailability"),
                 RoomName = SanitizeName(ReadString(request, "roomName")),
                 HostName = nickname,
                 MaxPlayers = Math.Clamp(ReadInt(request, "maxPlayers", 4), 2, 8),
                 ModVersion = ReadString(request, "modVersion"),
+                FeatureVersion = ReadString(request, "featureVersion"),
+                RematchLobby = rematch,
                 SavedSlots = ParseSavedSlots(request),
                 HostReconnectEnabled = ReadBool(request, "reconnectEnabled")
             };
+            if (previous != null)
+            {
+                SaveReturnRun(room.RoomId, previous with { HostToken = room.HostToken });
+            }
             control = NewControl("host", room.RoomId, 0);
             room.HostControl = control;
             _roomsById[room.RoomId] = room;
+            if (rematch != null)
+            {
+                rematch.NextRoom = room;
+            }
         }
 
         Log($"房间已创建：{ShortRoomId(room.RoomId)}，房主 {room.HostName}，人数上限 {room.MaxPlayers}。");
@@ -921,6 +987,7 @@ internal sealed partial class WebRelayServer
             ["transport"] = "websocket",
             ["roomId"] = room.RoomId,
             ["hostToken"] = room.HostToken,
+            ["returnHostKey"] = room.ReturnEnabled ? room.ReturnKey : null,
             ["controlToken"] = control.Token,
             ["graceSeconds"] = _config.GraceSeconds,
             ["rejoinReservationSeconds"] = _config.RejoinReservationSeconds,
@@ -977,6 +1044,24 @@ internal sealed partial class WebRelayServer
             {
                 return Error("玩家 ID 无效", "bad_request");
             }
+            if (room.RematchLobby is { } rematch && !room.Started && rematch.ExpiresAt > DateTime.UtcNow &&
+                (!rematch.Ready ||
+                 !rematch.ClientTokens.TryGetValue(netId, out string? expected) ||
+                 expected != ReadString(request, "rematchToken") ||
+                 rematch.FeatureVersion != ReadString(request, "featureVersion")))
+            {
+                return Error("下一局仅向原队伍开放", "rematch_unavailable");
+            }
+            string returnKey = ReadString(request, "returnKey");
+            if (returnKey.Length > 0 &&
+                (!_returnRuns.TryGetValue(roomId, out ReturnRun? run) || run.Ended ||
+                 run.FeaturesMatched == false || !run.Players.Contains(netId) ||
+                 !MatchesReturnKey(returnKey, PlayerReturnKey(run.Key, netId)) ||
+                 (room.Started ? rejoinToken.Length == 0 :
+                    !room.ReturnLobbyReady || !room.SavedSlots.Any(slot => slot.NetId == netId && !slot.IsHost))))
+            {
+                return Error("无法返回原房间", "rejoin_denied");
+            }
             DateTime now = DateTime.UtcNow;
             ClientState? seat = room.Clients.Find(candidate => candidate.NetId == netId);
             if (joinRequestId != Guid.Empty &&
@@ -989,12 +1074,13 @@ internal sealed partial class WebRelayServer
                 pending.PreviousRejoinToken == rejoinToken &&
                 ClientReservationActive(room, seat, now))
             {
-                return BuildJoinResponse(room, seat, seat.Control, rejoinToken.Length != 0);
+                return BuildJoinResponse(room, seat, seat.Control, rejoinToken.Length != 0,
+                    ReadBool(request, "lobbyPreview"));
             }
             ClientState? existing = null;
             if (!string.IsNullOrWhiteSpace(rejoinToken))
             {
-                if (!room.ReconnectEnabled)
+                if (!room.ReconnectEnabled || room.FeatureVersion != ReadString(request, "featureVersion"))
                 {
                     return Error(
                         "房间内存在未启用断线重连的玩家，重连功能已关闭",
@@ -1031,7 +1117,8 @@ internal sealed partial class WebRelayServer
                     Name = nickname,
                     ClientToken = NewToken(32),
                     RejoinToken = NewToken(32),
-                    ReconnectEnabled = reconnectEnabled
+                    ReconnectEnabled = reconnectEnabled,
+                    FeatureVersion = ReadString(request, "featureVersion")
                 };
                 int index = room.Clients.IndexOf(existing);
                 room.Clients[index] = client;
@@ -1046,7 +1133,8 @@ internal sealed partial class WebRelayServer
                     Name = nickname,
                     ClientToken = NewToken(32),
                     RejoinToken = NewToken(32),
-                    ReconnectEnabled = reconnectEnabled
+                    ReconnectEnabled = reconnectEnabled,
+                    FeatureVersion = ReadString(request, "featureVersion")
                 };
                 room.Clients.Add(client);
             }
@@ -1064,7 +1152,7 @@ internal sealed partial class WebRelayServer
             {
                 client.PendingJoin = new JoinAttempt(joinRequestId, rejoinToken, now.AddSeconds(30));
             }
-            response = BuildJoinResponse(room, client, control, rejoined);
+            response = BuildJoinResponse(room, client, control, rejoined, ReadBool(request, "lobbyPreview"));
         }
         if (replacedControl != null)
         {
@@ -1082,7 +1170,7 @@ internal sealed partial class WebRelayServer
     }
 
     private JsonObject BuildJoinResponse(
-        Room room, ClientState client, ControlSession control, bool rejoined)
+        Room room, ClientState client, ControlSession control, bool rejoined, bool lobbyPreview)
     {
         return new JsonObject
         {
@@ -1093,8 +1181,12 @@ internal sealed partial class WebRelayServer
             ["roomId"] = room.RoomId,
             ["clientToken"] = client.ClientToken,
             ["rejoinToken"] = client.RejoinToken,
+            ["returnKey"] = room.ReturnEnabled &&
+                (client.FeatureVersion.Length == 0 || HasMatchingFeatures(room))
+                ? PlayerReturnKey(room.ReturnKey, client.NetId) : null,
             ["controlToken"] = control.Token,
             ["players"] = BuildRoster(room),
+            ["lobbyPreview"] = lobbyPreview && !room.Started ? BuildLobbyModLists(room) : null,
             ["rejoinDelayMilliseconds"] = rejoined ? 750 : 0,
             ["graceSeconds"] = _config.GraceSeconds,
             ["rejoinReservationSeconds"] = _config.RejoinReservationSeconds,
@@ -1565,6 +1657,11 @@ internal sealed partial class WebRelayServer
                 lock (_gate)
                 {
                     DateTime now = DateTime.UtcNow;
+                    foreach (string expiredRematch in _rematches.Where(entry => entry.Value.ExpiresAt <= now)
+                                 .Select(entry => entry.Key).ToArray())
+                    {
+                        _rematches.Remove(expiredRematch);
+                    }
                     foreach (Room room in _roomsById.Values.ToArray())
                     {
                         if (!HostReservationActive(room, now))

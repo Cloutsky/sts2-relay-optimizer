@@ -906,21 +906,21 @@ internal static class RelayStateRestorer
         return result;
     }
 
-    public static string? GetRoomRestoreBlockReason()
+    public static string? GetRoomRestoreBlockCode()
     {
         RelayRoomResumeState state = CaptureRoomState();
         if (string.IsNullOrEmpty(state.fingerprint))
         {
-            return RelayText.Get("recovery.room_unstable");
+            return "recovery.room_unstable";
         }
         if (state.roomType == RoomType.Shop &&
             state.shopPlayers.Any(player => player.isBlitz))
         {
-            return RelayText.Get("recovery.blitz_shop");
+            return "recovery.blitz_shop";
         }
         if (state.roomType == RoomType.Event && !state.eventInitialPage)
         {
-            return RelayText.Get("recovery.event_advanced");
+            return "recovery.event_advanced";
         }
         return null;
     }

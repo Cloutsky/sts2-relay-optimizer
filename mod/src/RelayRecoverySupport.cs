@@ -15,7 +15,7 @@ using MegaCrit.Sts2.Core.Runs;
 
 namespace Sts2RelayOptimizer;
 
-internal sealed record RelayRecoverySupport(bool Supported, string Reason);
+internal sealed record RelayRecoverySupport(bool Supported, string Reason, string Code = "");
 
 internal static class RelayRecoverySupportEvaluator
 {
@@ -24,32 +24,32 @@ internal static class RelayRecoverySupportEvaluator
         RunManager runManager = RunManager.Instance;
         if (runManager.NetService.IsGameLoading)
         {
-            return Blocked(RelayText.Get("recovery.loading"));
+            return Blocked("recovery.loading");
         }
         NOverlayStack? overlays = NOverlayStack.Instance;
         bool rewardScreen = overlays?.Peek() is NRewardsScreen;
         if (overlays?.ScreenCount > 0 && !rewardScreen)
         {
-            return Blocked(RelayText.Get("recovery.overlay"));
+            return Blocked("recovery.overlay");
         }
         if (NCapstoneContainer.Instance?.CurrentCapstoneScreen != null)
         {
-            return Blocked(RelayText.Get("recovery.capstone"));
+            return Blocked("recovery.capstone");
         }
         if (runManager.ActionExecutor.IsRunning ||
             !runManager.ActionQueueSet.IsEmpty)
         {
-            return Blocked(RelayText.Get("recovery.actions_pending"));
+            return Blocked("recovery.actions_pending");
         }
         if (HasPendingActionSynchronizationState(runManager))
         {
-            return Blocked(RelayText.Get("recovery.sync_pending"));
+            return Blocked("recovery.sync_pending");
         }
 
         RunState? state = runManager.DebugOnlyGetState();
         if (state == null)
         {
-            return Blocked(RelayText.Get("recovery.no_run"));
+            return Blocked("recovery.no_run");
         }
 
         if (state.CurrentRoom is CombatRoom)
@@ -61,17 +61,17 @@ internal static class RelayRecoverySupportEvaluator
             }
             if (!combat.IsInProgress)
             {
-                return Blocked(RelayText.Get("recovery.combat_ending"));
+                return Blocked("recovery.combat_ending");
             }
             if (combat.IsStarting ||
                 combat.EndingPlayerTurnPhaseOne ||
                 combat.EndingPlayerTurnPhaseTwo)
             {
-                return Blocked(RelayText.Get("recovery.turn_resolving"));
+                return Blocked("recovery.turn_resolving");
             }
             if (NCombatRoom.Instance == null)
             {
-                return Blocked(RelayText.Get("recovery.combat_scene"));
+                return Blocked("recovery.combat_scene");
             }
             return new RelayRecoverySupport(true, string.Empty);
         }
@@ -82,12 +82,12 @@ internal static class RelayRecoverySupportEvaluator
                 !GodotObject.IsInstanceValid(NMapScreen.Instance) ||
                 !NMapScreen.Instance.Visible)
             {
-                return Blocked(RelayText.Get("recovery.map_scene"));
+                return Blocked("recovery.map_scene");
             }
             if (RelayMapVoteResync.HasActiveDrawing(
                     state.Players.Select(player => player.NetId)))
             {
-                return Blocked(RelayText.Get("recovery.drawing"));
+                return Blocked("recovery.drawing");
             }
             return new RelayRecoverySupport(true, string.Empty);
         }
@@ -95,21 +95,17 @@ internal static class RelayRecoverySupportEvaluator
         if (state.CurrentRoom?.RoomType is
             RoomType.Event or RoomType.Shop or RoomType.RestSite or RoomType.Treasure)
         {
-            string? roomReason = RelayStateRestorer.GetRoomRestoreBlockReason();
+            string? roomReason = RelayStateRestorer.GetRoomRestoreBlockCode();
             return roomReason == null
                 ? new RelayRecoverySupport(true, string.Empty)
                 : Blocked(roomReason);
         }
 
-        return Blocked(
-            RelayText.Get(
-                "recovery.unsupported_room",
-                state.CurrentRoom?.RoomType.ToString() ??
-                RelayText.Get("default.unknown")));
+        return Blocked("recovery.unsupported_room", state.CurrentRoom?.RoomType.ToString() ?? RelayText.Get("default.unknown"));
     }
 
-    private static RelayRecoverySupport Blocked(string reason) =>
-        new(false, reason);
+    private static RelayRecoverySupport Blocked(string code, params object[] args) =>
+        new(false, RelayText.Get(code, args), code);
 
     private static bool HasPendingActionSynchronizationState(
         RunManager runManager)

@@ -38,7 +38,7 @@ internal static class Program
 
         try
         {
-            WebRelayServer server = new(config);
+            WebRelayServer server = new(config, Path.GetFullPath(configPath) + ".return-runs.json");
             await server.RunAsync(cancellation.Token);
             return 0;
         }

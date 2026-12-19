@@ -116,6 +116,16 @@ internal static class RelayPatches
         {
             MethodBase? method = frame.GetMethod();
             Type? declaringType = method?.DeclaringType;
+            if (declaringType == typeof(PlatformUtil))
+            {
+                return false;
+            }
+            if ((declaringType == typeof(NMultiplayerSubmenu) && method?.Name == "StartHostAsync") ||
+                (declaringType?.DeclaringType == typeof(NMultiplayerSubmenu) &&
+                 declaringType.Name.Contains("<StartHostAsync>", StringComparison.Ordinal)))
+            {
+                return true;
+            }
             if (declaringType == typeof(NMultiplayerHostSubmenu) &&
                 method?.Name == nameof(NMultiplayerHostSubmenu.StartHostAsync))
             {

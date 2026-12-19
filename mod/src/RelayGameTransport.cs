@@ -29,6 +29,7 @@ internal sealed class WebSocketNetClient : NetClient
     public override bool IsConnected => _connected;
     public override ulong NetId => _netId;
     public override ulong HostNetId => 1;
+    internal RelayClientRuntime Runtime => _runtime;
     // The game passes this value to Steam as steam_player_group. Host and
     // clients must report the same room identifier so friends are grouped
     // together in Steam's "playing with" status.
@@ -127,7 +128,9 @@ internal sealed class WebSocketNetClient : NetClient
     {
         bool notifyLocally = _connected;
         _connected = false;
-        bool leaveRoom = ShouldLeaveRoom(reason);
+        bool leaveRoom = ShouldLeaveRoom(reason) &&
+            !(reason == NetError.Quit && _runtime.HasReturnRun) &&
+            !(reason == NetError.CancelledJoin && _runtime.ReturningLive);
         _runtime.Data.Close(reason.ToString());
         _ = FinishDisconnectAsync(leaveRoom);
         if (notifyLocally)

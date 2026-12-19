@@ -28,9 +28,13 @@ namespace Sts2RelayOptimizer;
 
 internal static class RelayRunningJoin
 {
-    public static async Task JoinAsync(
-        NJoinFriendScreen screen,
-        IClientConnectionInitializer initializer)
+    public static async Task<bool> JoinAsync(
+        NSubmenu screen,
+        IClientConnectionInitializer initializer,
+        CancellationToken cancellationToken = default,
+        long? expectedStartTime = null,
+        Action? onReturnCommit = null,
+        Action<NetError>? onReturnJoinRejected = null)
     {
         Control? loading = screen.GetNodeOrNull<Control>("%LoadingOverlay");
         if (loading != null)
@@ -44,12 +48,15 @@ internal static class RelayRunningJoin
         Task? updateTask = null;
         ClientRejoinResponseMessage? responseMessage = null;
         bool readySent = false;
+        bool committed = false;
+        CancellationTokenRegistration cancelJoin = default;
         try
         {
             RelayLog.Info($"开始加入联机对局：{initializer}。");
             joinFlow = new JoinFlow(
                 new NetClientGameService(PeerVersionInfo.LocalDefault()),
                 initializer);
+            cancelJoin = cancellationToken.Register(joinFlow.CancelToken.Cancel);
             resume = RelayRejoinCoordinator.PrepareClient(joinFlow.NetService);
             updateCancellation = new CancellationTokenSource();
             updateTask = RunNetworkUpdateLoopAsync(
@@ -57,11 +64,22 @@ internal static class RelayRunningJoin
                 screen.GetTree(),
                 updateCancellation.Token);
             JoinResult result = await joinFlow.Begin(sceneTree: null);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (expectedStartTime.HasValue &&
+                (result.sessionState == RunSessionState.InLobby ||
+                 (result.loadJoinResponse?.serializableRun ?? result.rejoinResponse?.serializableRun) is not { } run ||
+                 run.StartTime != expectedStartTime.Value ||
+                 run.Players.All(player => player.NetId != joinFlow.NetService.NetId)))
+            {
+                throw new InvalidDataException("Return handshake does not match the original save.");
+            }
             if (result.sessionState is
                 RunSessionState.InLobby or RunSessionState.InLoadedLobby)
             {
-                OpenLobbyScreen(screen, joinFlow, result);
-                return;
+                onReturnCommit?.Invoke();
+                committed = true;
+                OpenLobbyScreen(screen, joinFlow, result, expectedStartTime.HasValue);
+                return true;
             }
             if (result.sessionState != RunSessionState.Running ||
                 result.rejoinResponse is not { } response)
@@ -77,7 +95,10 @@ internal static class RelayRunningJoin
             responseMessage = response;
 
             RelayRunResumeMessage resumeMessage = await resume.WaitAsync(
-                TimeSpan.FromSeconds(15));
+                TimeSpan.FromSeconds(15)).WaitAsync(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            onReturnCommit?.Invoke();
+            committed = true;
             uint restoredChecksum = await RestoreRunAsync(
                 joinFlow.NetService,
                 response,
@@ -96,10 +117,25 @@ internal static class RelayRunningJoin
                     RelayStateRestorer.CaptureRestoredRoomFingerprint(resumeMessage.room)
             });
             readySent = true;
+            return true;
         }
         catch (Exception error)
         {
-            RelayLog.Error($"恢复到进行中的联机对局失败：{error}");
+            if (onReturnCommit != null && !committed)
+            {
+                if (!cancellationToken.IsCancellationRequested)
+                {
+                    if (error is ClientConnectionFailedException rejected)
+                    {
+                        onReturnJoinRejected?.Invoke(rejected.info.GetReason());
+                    }
+                    RelayLog.Info($"暂时无法返回多人对局：{error.Message}");
+                }
+            }
+            else
+            {
+                RelayLog.Error($"恢复到进行中的联机对局失败：{error}");
+            }
             if (!readySent &&
                 responseMessage.HasValue &&
                 joinFlow?.NetService.IsConnected == true)
@@ -120,14 +156,19 @@ internal static class RelayRunningJoin
             catch
             {
             }
-            RelayUi.ShowMessage(
-                RelayText.Get("rejoin.failed.title"),
-                RelayText.Get(
-                    "rejoin.failed.body",
-                    RelayText.ExceptionDetail(error)));
+            if (onReturnCommit == null || committed)
+            {
+                RelayUi.ShowMessage(
+                    RelayText.Get("rejoin.failed.title"),
+                    RelayText.Get(
+                        "rejoin.failed.body",
+                        RelayText.ExceptionDetail(error)));
+            }
+            return committed;
         }
         finally
         {
+            cancelJoin.Dispose();
             resume?.Dispose();
             if (!readySent && responseMessage.HasValue)
             {
@@ -156,9 +197,10 @@ internal static class RelayRunningJoin
     }
 
     private static void OpenLobbyScreen(
-        NJoinFriendScreen screen,
+        NSubmenu screen,
         JoinFlow joinFlow,
-        JoinResult result)
+        JoinResult result,
+        bool autoReady)
     {
         object stack = AccessTools.Field(
                 typeof(NJoinFriendScreen),
@@ -226,6 +268,7 @@ internal static class RelayRunningJoin
                     joinFlow.NetService,
                     result.loadJoinResponse!.Value);
                 PushSubmenu(stack, target);
+                ReadyIfReturning(target, autoReady);
                 return;
             }
             if (result.gameMode == GameMode.Daily)
@@ -236,6 +279,7 @@ internal static class RelayRunningJoin
                     joinFlow.NetService,
                     result.loadJoinResponse!.Value);
                 PushSubmenu(stack, target);
+                ReadyIfReturning(target, autoReady);
                 return;
             }
             NMultiplayerLoadGameScreen loadTarget =
@@ -244,12 +288,22 @@ internal static class RelayRunningJoin
                 joinFlow.NetService,
                 result.loadJoinResponse!.Value);
             PushSubmenu(stack, loadTarget);
+            ReadyIfReturning(loadTarget, autoReady);
             return;
         }
         throw new ArgumentOutOfRangeException(
             nameof(result.gameMode),
             result.gameMode,
             RelayText.Get("rejoin.unsupported_mode"));
+    }
+
+    private static void ReadyIfReturning(Node target, bool autoReady)
+    {
+        if (autoReady)
+        {
+            AccessTools.Method(target.GetType(), "OnEmbarkPressed")!
+                .Invoke(target, new object?[] { null });
+        }
     }
 
     private static T GetSubmenu<T>(object stack) where T : Node =>

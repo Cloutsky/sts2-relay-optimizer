@@ -1,7 +1,12 @@
 using Godot;
 using HarmonyLib;
+using MegaCrit.Sts2.addons.mega_text;
+using MegaCrit.Sts2.Core.ControllerInput;
 using MegaCrit.Sts2.Core.Helpers;
 using MegaCrit.Sts2.Core.Nodes;
+using MegaCrit.Sts2.Core.Nodes.CommonUi;
+using MegaCrit.Sts2.Core.Nodes.GodotExtensions;
+using MegaCrit.Sts2.Core.Nodes.Multiplayer;
 using MegaCrit.Sts2.Core.Nodes.Screens.MainMenu;
 using MegaCrit.Sts2.Core.Nodes.Screens.ScreenContext;
 
@@ -10,78 +15,46 @@ namespace Sts2RelayOptimizer;
 internal static class RelaySettingsUi
 {
     private const string ButtonName = "Sts2RelayOptimizerSettingsButton";
+    private static readonly Color Cream = new("f2e2c3");
+    private static readonly Color Gold = new("d9b875");
+    private static readonly Color Muted = new("c7c7bf");
+    private static readonly Color Error = new("ffad97");
 
-    [HarmonyPatch(typeof(NMainMenu), "_Ready")]
+    [HarmonyPatch(typeof(NMainMenu), nameof(NMainMenu._Ready))]
     private static class MainMenuReadyPatch
     {
         private static void Postfix(NMainMenu __instance)
         {
-            if (__instance.GetNodeOrNull<Button>(ButtonName) != null)
+            if (__instance.GetNodeOrNull<NMainMenuTextButton>(ButtonName) != null ||
+                __instance.GetNodeOrNull<NMainMenuTextButton>(
+                    "MainMenuTextButtons/SettingsButton") is not { label: { } sourceLabel } source)
             {
-                UpdateButtonVisibility(__instance);
-                ScheduleButtonVisibilityUpdate(__instance);
                 return;
             }
 
-            Button button = new()
-            {
-                Name = ButtonName,
-                Text = RelayText.Get("settings.button"),
-                FocusMode = Control.FocusModeEnum.All,
-                TooltipText = RelayText.Get("settings.button.tooltip"),
-                ZIndex = 20,
-                AnchorLeft = 1,
-                AnchorRight = 1,
-                AnchorTop = 1,
-                AnchorBottom = 1,
-                OffsetLeft = -296,
-                OffsetRight = -13,
-                OffsetTop = -132,
-                OffsetBottom = -82
-            };
-            StyleBoxFlat normal = new()
-            {
-                BgColor = new Color(0.13f, 0.11f, 0.09f, 0.92f),
-                BorderColor = new Color(0.58f, 0.43f, 0.22f, 0.9f),
-                BorderWidthLeft = 1,
-                BorderWidthTop = 1,
-                BorderWidthRight = 1,
-                BorderWidthBottom = 1,
-                CornerRadiusTopLeft = 4,
-                CornerRadiusTopRight = 4,
-                CornerRadiusBottomLeft = 4,
-                CornerRadiusBottomRight = 4,
-                ContentMarginLeft = 12,
-                ContentMarginRight = 12
-            };
-            StyleBoxFlat hover = (StyleBoxFlat)normal.Duplicate();
-            hover.BgColor = new Color(0.22f, 0.17f, 0.10f, 0.96f);
-            hover.BorderColor = new Color(0.95f, 0.72f, 0.30f);
-            button.AddThemeStyleboxOverride("normal", normal);
-            button.AddThemeStyleboxOverride("hover", hover);
-            button.AddThemeStyleboxOverride("pressed", hover);
-            button.AddThemeColorOverride("font_color", new Color(0.96f, 0.91f, 0.78f));
-            button.AddThemeFontSizeOverride("font_size", 16);
-            Font font = __instance.GetThemeFont("font", "Label");
-            if (font != null)
-            {
-                button.AddThemeFontOverride("font", font);
-            }
-            RelayText.ApplyFont(button);
-            button.Connect(BaseButton.SignalName.Pressed, Callable.From(() => Open(__instance)));
+            NMainMenuTextButton button = (NMainMenuTextButton)source.Duplicate(
+                (int)Node.DuplicateFlags.Scripts);
+            button.Name = ButtonName;
+            button.label = button.GetNode<MegaLabel>(source.GetPathTo(sourceLabel));
+            button.label.HorizontalAlignment = HorizontalAlignment.Center;
+            button.label.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect);
+            button.FocusMode = Control.FocusModeEnum.All;
+            button.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.BottomRight);
+            button.OffsetLeft = -372;
+            button.OffsetRight = -32;
+            button.OffsetTop = -146;
+            button.OffsetBottom = -90;
+            button.Connect(
+                NClickableControl.SignalName.Released,
+                Callable.From<NMainMenuTextButton>(Open));
             __instance.AddChild(button);
-            UpdateButtonVisibility(__instance);
-            ScheduleButtonVisibilityUpdate(__instance);
-        }
-    }
 
-    [HarmonyPatch(typeof(NMainMenu), "OnSubmenuStackChanged")]
-    private static class SubmenuStackChangedPatch
-    {
-        private static void Postfix(NMainMenu __instance)
-        {
-            UpdateButtonVisibility(__instance);
-            ScheduleButtonVisibilityUpdate(__instance);
+            // A submenu can emit its update before the outgoing screen stops being active.
+            // Check the settled screen while this main menu exists, including after modal transitions.
+            Godot.Timer visibilityTimer = new() { WaitTime = 0.1, Autostart = true };
+            visibilityTimer.Timeout += () => UpdateButton(__instance);
+            __instance.AddChild(visibilityTimer);
+            UpdateButton(__instance);
         }
     }
 
@@ -90,318 +63,388 @@ internal static class RelaySettingsUi
     {
         private static void Postfix()
         {
-            UpdateButtonVisibility();
-            ScheduleButtonVisibilityUpdate();
-        }
-    }
-
-    private static void UpdateButtonVisibility(NMainMenu? mainMenu = null)
-    {
-        NGame? game = NGame.Instance;
-        if (game == null || !GodotObject.IsInstanceValid(game))
-        {
-            return;
-        }
-
-        mainMenu ??= game.MainMenu;
-        if (mainMenu == null || !GodotObject.IsInstanceValid(mainMenu))
-        {
-            return;
-        }
-
-        Button? button = mainMenu.GetNodeOrNull<Button>(ButtonName);
-        if (button == null || !GodotObject.IsInstanceValid(button))
-        {
-            return;
-        }
-
-        button.Text = RelayText.Get("settings.button");
-        button.TooltipText = RelayText.Get("settings.button.tooltip");
-        RelayText.ApplyFont(button);
-        button.Visible = ActiveScreenContext.Instance.GetCurrentScreen() is
-            NMainMenu or NMultiplayerSubmenu;
-    }
-
-    private static void ScheduleButtonVisibilityUpdate(NMainMenu? mainMenu = null)
-    {
-        try
-        {
-            Callable.From(() =>
+            if (NGame.Instance?.MainMenu is { } menu && GodotObject.IsInstanceValid(menu))
             {
-                if (mainMenu == null || GodotObject.IsInstanceValid(mainMenu))
-                {
-                    UpdateButtonVisibility(mainMenu);
-                }
-            }).CallDeferred();
-        }
-        catch
-        {
+                UpdateButton(menu);
+            }
         }
     }
 
-    private static void Open(Node screen)
+    private static void UpdateButton(NMainMenu menu)
     {
-        NGame? game = NGame.Instance;
-        if (game == null || !GodotObject.IsInstanceValid(game))
+        if (menu.GetNodeOrNull<NMainMenuTextButton>(ButtonName) is not { label: { } label } button)
         {
             return;
         }
 
-        Node? existing = game.FindChild("Sts2RelayOptimizerSettingsLayer", recursive: true, owned: false);
-        if (existing != null)
+        bool visible = ReferenceEquals(NGame.Instance?.MainMenu, menu) &&
+            ActiveScreenContext.Instance.GetCurrentScreen() is NMainMenu or NMultiplayerSubmenu;
+        if (button.Visible != visible)
+        {
+            button.Visible = visible;
+        }
+        string text = RelayText.Get("settings.button");
+        string tooltip = RelayText.Get("settings.button.tooltip");
+        if (label.Text != text || button.TooltipText != tooltip)
+        {
+            label.SetTextAutoSize(text);
+            RelayText.ApplyFont(label);
+            label.PivotOffset = label.Size * 0.5f;
+            button.TooltipText = tooltip;
+        }
+    }
+
+    private static void Open(NMainMenuTextButton entry)
+    {
+        if (NModalContainer.Instance is not { OpenModal: null } modals ||
+            NGenericPopup.Create() is not { } modal)
         {
             return;
         }
 
-        Font? screenFont = screen is Control control
-            ? control.GetThemeFont("font", "Label")
-            : null;
-        CanvasLayer layer = new()
-        {
-            Name = "Sts2RelayOptimizerSettingsLayer",
-            Layer = 1000
-        };
-
-        ColorRect shade = new()
-        {
-            Color = new Color(0f, 0f, 0f, 0.78f),
-            MouseFilter = Control.MouseFilterEnum.Stop
-        };
-        shade.SetAnchorsPreset(Control.LayoutPreset.FullRect);
-        layer.AddChild(shade);
+        modal.GetNode<NVerticalPopup>("VerticalPopup").Hide();
+        modal.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect);
 
         CenterContainer center = new();
-        center.SetAnchorsPreset(Control.LayoutPreset.FullRect);
-        layer.AddChild(center);
+        center.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect);
+        modal.AddChild(center);
 
-        PanelContainer panel = new()
-        {
-            CustomMinimumSize = new Vector2(760, 0)
-        };
-        if (screenFont != null)
-        {
-            panel.AddThemeFontOverride("font", screenFont);
-        }
-        RelayText.ApplyFont(panel);
+        PanelContainer panel = new();
+        StyleBoxFlat frameStyle = MakeStyle(new Color("27353d"), new Color("a68b60"), 32, 24);
+        frameStyle.BorderWidthTop = 2;
+        frameStyle.ShadowColor = new Color(0, 0, 0, 0.65f);
+        frameStyle.ShadowSize = 16;
+        panel.AddThemeStyleboxOverride("panel", frameStyle);
         center.AddChild(panel);
 
-        MarginContainer margin = new();
-        margin.AddThemeConstantOverride("margin_left", 28);
-        margin.AddThemeConstantOverride("margin_right", 28);
-        margin.AddThemeConstantOverride("margin_top", 24);
-        margin.AddThemeConstantOverride("margin_bottom", 24);
-        panel.AddChild(margin);
+        VBoxContainer frame = new();
+        frame.AddThemeConstantOverride("separation", 14);
+        panel.AddChild(frame);
+        Label title = MakeLabel("settings.title", Gold, 36);
+        title.HorizontalAlignment = HorizontalAlignment.Center;
+        frame.AddChild(title);
+        frame.AddChild(MakeDivider());
 
-        VBoxContainer body = new();
-        body.AddThemeConstantOverride("separation", 12);
-        margin.AddChild(body);
-
-        Label title = new()
+        ScrollContainer scroll = new()
         {
-            Text = RelayText.Get("settings.title"),
-            HorizontalAlignment = HorizontalAlignment.Center
+            HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled,
+            FollowFocus = true
         };
-        title.AddThemeFontSizeOverride("font_size", 26);
-        body.AddChild(title);
+        frame.AddChild(scroll);
+        VBoxContainer form = new() { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+        form.AddThemeConstantOverride("separation", 10);
+        scroll.AddChild(form);
 
-        Label description = new()
-        {
-            Text = RelayText.Get("settings.description"),
-            AutowrapMode = TextServer.AutowrapMode.WordSmart
-        };
-        body.AddChild(description);
+        CheckButton relay = MakeToggle("settings.enable_relay", RelayConfig.Enabled);
+        form.AddChild(relay);
 
-        CheckButton customServerEnabled = new()
-        {
-            Text = RelayText.Get("settings.enable_relay"),
-            ButtonPressed = RelayConfig.Enabled
-        };
-        body.AddChild(customServerEnabled);
-
-        CheckButton reconnectEnabled = new()
-        {
-            Text = RelayText.Get("settings.enable_rejoin"),
-            ButtonPressed = RelayConfig.ReconnectEnabled,
-            TooltipText = RelayText.Get("settings.rejoin.tooltip")
-        };
-        body.AddChild(reconnectEnabled);
-
-        body.AddChild(LabelText(RelayText.Get("settings.host_label")));
+        HBoxContainer endpoint = new();
+        endpoint.AddThemeConstantOverride("separation", 14);
+        form.AddChild(endpoint);
         LineEdit host = new()
         {
             Text = RelayConfig.ServerHost,
-            PlaceholderText = RelayText.Get("settings.host.placeholder"),
-            CustomMinimumSize = new Vector2(0, 38)
+            PlaceholderText = RelayText.Get("settings.host.placeholder")
         };
-        body.AddChild(host);
-
-        body.AddChild(LabelText(RelayText.Get("settings.port_label")));
+        AddField(endpoint, "settings.host_label", host);
         SpinBox port = new()
         {
             MinValue = 1,
             MaxValue = 65535,
             Step = 1,
             Value = RelayConfig.ServerPort,
-            CustomMinimumSize = new Vector2(0, 38)
+            CustomMinimumSize = new Vector2(128, 42)
         };
-        body.AddChild(port);
+        AddField(endpoint, "settings.port_label", port, expand: false);
 
-        body.AddChild(LabelText(RelayText.Get("settings.nickname_label")));
+        HBoxContainer diagnostics = new() { Alignment = BoxContainer.AlignmentMode.End };
+        diagnostics.AddThemeConstantOverride("separation", 14);
+        form.AddChild(diagnostics);
+
+        Label status = MakeLabel(null, Muted, 21);
+        status.VerticalAlignment = VerticalAlignment.Center;
+        status.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+        diagnostics.AddChild(status);
+        Button test = MakeButton("settings.test");
+        diagnostics.AddChild(test);
+
+        form.AddChild(MakeDivider());
         LineEdit nickname = new()
         {
             Text = string.IsNullOrWhiteSpace(RelayConfig.ConfiguredNickname)
                 ? RelayConfig.ResolveDefaultNickname()
                 : RelayConfig.ConfiguredNickname,
             PlaceholderText = RelayText.Get("settings.nickname.placeholder"),
-            MaxLength = 32,
-            CustomMinimumSize = new Vector2(0, 38)
+            MaxLength = 32
         };
-        body.AddChild(nickname);
+        AddField(form, "settings.nickname_label", nickname);
+        form.AddChild(MakeDivider());
 
-        Label error = new()
-        {
-            Text = string.Empty,
-            Modulate = new Color(1f, 0.45f, 0.45f),
-            AutowrapMode = TextServer.AutowrapMode.WordSmart
-        };
-        body.AddChild(error);
+        CheckButton reconnect = MakeToggle("settings.enable_rejoin", RelayConfig.ReconnectEnabled);
+        form.AddChild(reconnect);
+        form.AddChild(MakeLabel("settings.rejoin.help", Muted, 21));
+        form.AddChild(MakeDivider());
+        CheckButton settlementOrder = MakeToggle("settings.settlement_order", RelayConfig.ShowSettlementOrder);
+        form.AddChild(settlementOrder);
+        form.AddChild(MakeLabel("settings.settlement_order.help", Muted, 21));
 
-        Label testStatus = new()
-        {
-            Text = string.Empty,
-            AutowrapMode = TextServer.AutowrapMode.WordSmart
-        };
-        body.AddChild(testStatus);
+        frame.AddChild(MakeDivider());
+        HBoxContainer footer = new() { Alignment = BoxContainer.AlignmentMode.End };
+        footer.AddThemeConstantOverride("separation", 12);
+        frame.AddChild(footer);
 
-        HBoxContainer actions = new()
-        {
-            Alignment = BoxContainer.AlignmentMode.End
-        };
-        actions.AddThemeConstantOverride("separation", 12);
-        body.AddChild(actions);
+        Label saveError = MakeLabel(null, Error, 21);
+        saveError.VerticalAlignment = VerticalAlignment.Center;
+        saveError.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+        footer.AddChild(saveError);
+        Button close = MakeButton("settings.close");
+        footer.AddChild(close);
+        Button save = MakeButton("settings.save", primary: true);
+        footer.AddChild(save);
 
-        Button close = new()
-        {
-            Text = RelayText.Get("settings.close"),
-            CustomMinimumSize = new Vector2(120, 42)
-        };
-        close.Connect(BaseButton.SignalName.Pressed, Callable.From(() => layer.QueueFree()));
-        actions.AddChild(close);
+        CancellationTokenSource? activeTest = null;
 
-        Button test = new()
+        void CancelTest()
         {
-            Text = RelayText.Get("settings.test"),
-            CustomMinimumSize = new Vector2(140, 42)
-        };
-        test.Connect(BaseButton.SignalName.Pressed, Callable.From(() =>
-        {
-            _ = TaskHelper.RunSafely(TestConnectionAsync(test, testStatus, host, port, error));
-        }));
-        actions.AddChild(test);
+            CancellationTokenSource? pending = activeTest;
+            activeTest = null;
+            pending?.Cancel();
+        }
 
-        Button save = new()
+        void Close()
         {
-            Text = RelayText.Get("settings.save"),
-            CustomMinimumSize = new Vector2(120, 42)
-        };
-        save.Connect(BaseButton.SignalName.Pressed, Callable.From(() =>
+            CancelTest();
+            modals.ClearIfOpen(modal);
+            if (GodotObject.IsInstanceValid(entry) && entry.IsVisibleInTree())
+            {
+                entry.GrabFocus();
+            }
+        }
+
+        void UpdateFocusOrder()
         {
-            string hostText = host.Text.Trim();
-            string nicknameText = RelayConfig.SanitizeNickname(nickname.Text);
-            string normalizedHost = hostText;
-            int normalizedPort = (int)port.Value;
-            if ((customServerEnabled.ButtonPressed || !string.IsNullOrWhiteSpace(hostText)) &&
+            Control[] controls = relay.ButtonPressed
+                ? activeTest == null
+                    ? [relay, host, port.GetLineEdit(), test, nickname, reconnect, settlementOrder, close, save]
+                    : [relay, host, port.GetLineEdit(), nickname, reconnect, settlementOrder, close, save]
+                : [relay, nickname, reconnect, settlementOrder, close, save];
+            for (int index = 0; index < controls.Length; index++)
+            {
+                Control current = controls[index];
+                current.FocusNext = current.GetPathTo(controls[(index + 1) % controls.Length]);
+                current.FocusPrevious = current.GetPathTo(
+                    controls[(index + controls.Length - 1) % controls.Length]);
+            }
+        }
+
+        void RefreshEndpoint()
+        {
+            host.Editable = relay.ButtonPressed;
+            port.Editable = relay.ButtonPressed;
+            host.FocusMode = relay.ButtonPressed ? Control.FocusModeEnum.All : Control.FocusModeEnum.None;
+            port.GetLineEdit().FocusMode = host.FocusMode;
+            test.Disabled = !relay.ButtonPressed || activeTest != null;
+            UpdateFocusOrder();
+        }
+
+        void EndpointChanged()
+        {
+            CancelTest();
+            status.Text = string.Empty;
+            saveError.Text = string.Empty;
+            RefreshEndpoint();
+        }
+
+        async Task TestConnectionAsync()
+        {
+            port.Apply();
+            if (!RelayConfig.TryNormalizeEndpoint(
+                    host.Text, (int)port.Value, out string server, out int serverPort, out string error))
+            {
+                status.Text = error;
+                status.Modulate = Error;
+                return;
+            }
+
+            saveError.Text = string.Empty;
+            using CancellationTokenSource attempt = new();
+            activeTest = attempt;
+            status.Text = RelayText.Get("settings.testing");
+            status.Modulate = Muted;
+            RefreshEndpoint();
+            try
+            {
+                RelayConnectionTestResult result = await RelayApi.TestServerAsync(
+                    server, serverPort, attempt.Token);
+                if (!ReferenceEquals(activeTest, attempt) ||
+                    !GodotObject.IsInstanceValid(modal) ||
+                    !ReferenceEquals(modals.OpenModal, modal))
+                {
+                    return;
+                }
+
+                status.Text = result.Message;
+                status.Modulate = result.DirectoryReachable ? new Color("b5d593") : Error;
+            }
+            finally
+            {
+                if (ReferenceEquals(activeTest, attempt))
+                {
+                    activeTest = null;
+                    if (GodotObject.IsInstanceValid(modal) && ReferenceEquals(modals.OpenModal, modal))
+                    {
+                        RefreshEndpoint();
+                    }
+                }
+            }
+        }
+
+        close.Pressed += Close;
+        test.Pressed += () => _ = TaskHelper.RunSafely(TestConnectionAsync());
+        save.Pressed += () =>
+        {
+            port.Apply();
+            string server = host.Text.Trim();
+            int serverPort = (int)port.Value;
+            if ((relay.ButtonPressed || server.Length > 0) &&
                 !RelayConfig.TryNormalizeEndpoint(
-                    hostText,
-                    normalizedPort,
-                    out normalizedHost,
-                    out normalizedPort,
-                    out string endpointError))
+                    server, serverPort, out server, out serverPort, out string endpointError))
             {
-                error.Text = endpointError;
+                saveError.Text = endpointError;
+                host.GrabFocus();
                 return;
             }
-            if (string.IsNullOrWhiteSpace(nicknameText))
+            string localName = RelayConfig.SanitizeNickname(nickname.Text);
+            if (localName.Length == 0)
             {
-                error.Text = RelayText.Get("settings.nickname_required");
+                saveError.Text = RelayText.Get("settings.nickname_required");
+                nickname.GrabFocus();
                 return;
             }
 
-            RelayConfig.Save(
-                customServerEnabled.ButtonPressed,
-                reconnectEnabled.ButtonPressed,
-                normalizedHost,
-                normalizedPort,
-                nicknameText);
-            layer.QueueFree();
-        }));
-        actions.AddChild(save);
+            RelayConfig.Save(relay.ButtonPressed, reconnect.ButtonPressed, settlementOrder.ButtonPressed,
+                server, serverPort, localName);
+            Close();
+        };
 
-        void UpdateServerControls()
+        relay.Toggled += _ => EndpointChanged();
+        host.TextChanged += _ => EndpointChanged();
+        port.GetLineEdit().TextChanged += _ => EndpointChanged();
+        port.ValueChanged += _ => EndpointChanged();
+        nickname.TextChanged += _ => saveError.Text = string.Empty;
+        modals.Add(modal);
+        RelayText.ApplyFonts(modal);
+        RefreshEndpoint();
+
+        NHotkeyManager? hotkeys = NHotkeyManager.Instance;
+        hotkeys?.PushHotkeyReleasedBinding(MegaInput.cancel, modal, Close);
+        hotkeys?.PushHotkeyReleasedBinding(MegaInput.pauseAndBack, modal, Close);
+        Viewport viewport = modal.GetViewport();
+        void FitToWindow()
         {
-            bool serverEnabled = customServerEnabled.ButtonPressed;
-            host.Editable = serverEnabled;
-            port.Editable = serverEnabled;
-            test.Disabled = !serverEnabled;
-        }
-        customServerEnabled.Toggled += _ => UpdateServerControls();
-        UpdateServerControls();
-
-        RelayText.ApplyFonts(layer);
-        game.AddChild(layer);
-    }
-
-    private static async Task TestConnectionAsync(
-        Button testButton,
-        Label status,
-        LineEdit hostInput,
-        SpinBox portInput,
-        Label error)
-    {
-        if (!RelayConfig.TryNormalizeEndpoint(
-                hostInput.Text,
-                (int)portInput.Value,
-                out string host,
-                out int port,
-                out string endpointError))
-        {
-            error.Text = endpointError;
-            return;
+            Vector2 size = viewport.GetVisibleRect().Size;
+            panel.CustomMinimumSize = new Vector2(Mathf.Clamp(size.X - 36, 0, 810), 0);
+            scroll.CustomMinimumSize = new Vector2(0, Mathf.Clamp(size.Y - 210, 0, 458));
         }
 
-        error.Text = string.Empty;
-        status.Text = RelayText.Get("settings.testing");
-        status.Modulate = new Color(0.85f, 0.85f, 0.85f);
-        testButton.Disabled = true;
-        try
+        viewport.SizeChanged += FitToWindow;
+        modal.TreeExiting += () =>
         {
-            RelayConnectionTestResult result = await RelayApi.TestServerAsync(
-                host,
-                port,
-                CancellationToken.None);
-            status.Text = result.Message;
-            status.Modulate = result.DirectoryReachable
-                ? new Color(0.55f, 1f, 0.55f)
-                : new Color(1f, 0.55f, 0.45f);
-        }
-        catch (Exception exception)
-        {
-            status.Text = RelayApi.DescribeConnectionError(exception, host, port);
-            status.Modulate = new Color(1f, 0.55f, 0.45f);
-        }
-        finally
-        {
-            if (GodotObject.IsInstanceValid(testButton))
+            viewport.SizeChanged -= FitToWindow;
+            if (GodotObject.IsInstanceValid(hotkeys))
             {
-                testButton.Disabled = false;
+                hotkeys!.RemoveHotkeyReleasedBinding(MegaInput.cancel, modal, Close);
+                hotkeys.RemoveHotkeyReleasedBinding(MegaInput.pauseAndBack, modal, Close);
             }
-        }
+            CancelTest();
+        };
+        FitToWindow();
+        relay.GrabFocus();
     }
 
-    private static Label LabelText(string text) => new()
+    private static void AddField(BoxContainer parent, string key, Control input, bool expand = true)
     {
-        Text = text,
-        Modulate = new Color(0.88f, 0.88f, 0.88f)
+        VBoxContainer field = new()
+        {
+            SizeFlagsHorizontal = expand ? Control.SizeFlags.ExpandFill : Control.SizeFlags.Fill
+        };
+        field.AddThemeConstantOverride("separation", 4);
+        parent.AddChild(field);
+        field.AddChild(MakeLabel(key, Muted, 21));
+        input.CustomMinimumSize = new Vector2(input.CustomMinimumSize.X, 48);
+        LineEdit edit = input is SpinBox spin ? spin.GetLineEdit() : (LineEdit)input;
+        edit.AddThemeFontSizeOverride("font_size", 23);
+        edit.AddThemeColorOverride("font_color", Cream);
+        edit.AddThemeColorOverride("font_uneditable_color", new Color("a29e91"));
+        edit.AddThemeStyleboxOverride("normal", MakeStyle(new Color("19252c"), new Color("5c6e73"), 12, 5));
+        edit.AddThemeStyleboxOverride("read_only", MakeStyle(new Color("233038"), new Color("435159"), 12, 5));
+        edit.AddThemeStyleboxOverride("focus", MakeStyle(Colors.Transparent, Gold, 12, 5));
+        field.AddChild(input);
+    }
+
+    private static Label MakeLabel(string? key, Color color, int fontSize)
+    {
+        Label label = new()
+        {
+            Text = key == null ? string.Empty : RelayText.Get(key),
+            Modulate = color,
+            AutowrapMode = TextServer.AutowrapMode.WordSmart
+        };
+        label.AddThemeFontSizeOverride("font_size", fontSize);
+        return label;
+    }
+
+    private static HSeparator MakeDivider() => new()
+    {
+        Modulate = new Color(0.82f, 0.76f, 0.61f, 0.35f)
     };
-}
 
+    private static CheckButton MakeToggle(string key, bool enabled)
+    {
+        CheckButton toggle = new()
+        {
+            Text = RelayText.Get(key),
+            ButtonPressed = enabled
+        };
+        toggle.AddThemeFontSizeOverride("font_size", 24);
+        toggle.AddThemeColorOverride("font_color", Cream);
+        toggle.AddThemeColorOverride("font_pressed_color", Gold);
+        toggle.AddThemeStyleboxOverride("focus", MakeStyle(Colors.Transparent, Gold, 2, 2));
+        return toggle;
+    }
+
+    internal static Button MakeButton(string key, bool primary = false)
+    {
+        Button button = new()
+        {
+            Text = RelayText.Get(key),
+            CustomMinimumSize = new Vector2(primary ? 128 : 100, 46)
+        };
+        Color rest = new(primary ? "723b36" : "263239");
+        Color border = new(primary ? "be7961" : "69787a");
+        button.AddThemeFontSizeOverride("font_size", 22);
+        button.AddThemeColorOverride("font_color", Cream);
+        button.AddThemeStyleboxOverride("normal", MakeStyle(rest, border, 12, 7));
+        button.AddThemeStyleboxOverride("hover", MakeStyle(rest.Lightened(0.12f), Gold, 12, 7));
+        button.AddThemeStyleboxOverride("pressed", MakeStyle(rest.Darkened(0.18f), Gold, 12, 7));
+        button.AddThemeStyleboxOverride("disabled", MakeStyle(rest.Darkened(0.12f), border.Darkened(0.3f), 12, 7));
+        button.AddThemeStyleboxOverride("focus", MakeStyle(Colors.Transparent, Gold, 12, 7));
+        return button;
+    }
+
+    internal static StyleBoxFlat MakeStyle(Color background, Color border, int horizontal, int vertical)
+    {
+        StyleBoxFlat style = new()
+        {
+            BgColor = background,
+            BorderColor = border,
+            ContentMarginLeft = horizontal,
+            ContentMarginRight = horizontal,
+            ContentMarginTop = vertical,
+            ContentMarginBottom = vertical
+        };
+        style.SetBorderWidthAll(1);
+        style.SetCornerRadiusAll(4);
+        return style;
+    }
+}

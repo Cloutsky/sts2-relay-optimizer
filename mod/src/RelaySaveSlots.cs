@@ -19,6 +19,10 @@ internal static class RelaySaveSlots
     private static readonly object Sync = new();
     private static IReadOnlyList<RelaySavedSlot> _pending = Array.Empty<RelaySavedSlot>();
     private static long? _pendingStartTime;
+    internal static long? PendingStartTime
+    {
+        get { lock (Sync) { return _pendingStartTime; } }
+    }
     private static string? _ledgerPath;
 
     internal sealed class SaveLedger
@@ -66,15 +70,16 @@ internal static class RelaySaveSlots
 
         IReadOnlyDictionary<ulong, string> steamNames =
             await RelaySteamNames.ResolveAsync(
-                pending.Where(slot => !slot.IsHost).Select(slot => slot.NetId),
+                pending.Where(slot => !slot.IsHost && IsMissingPlayerName(slot.Name, slot.NetId))
+                    .Select(slot => slot.NetId),
                 cancellationToken);
-        string? localSteamName = RelaySteamNames.LocalNickname;
         List<RelaySavedSlot> resolved = new(pending.Count);
         foreach (RelaySavedSlot slot in pending)
         {
-            string name = slot.IsHost && !string.IsNullOrWhiteSpace(localSteamName)
-                ? localSteamName
-                : steamNames.TryGetValue(slot.NetId, out string? steamName)
+            string name = slot.IsHost
+                ? RelayConfig.EffectiveNickname
+                : IsMissingPlayerName(slot.Name, slot.NetId) &&
+                  steamNames.TryGetValue(slot.NetId, out string? steamName)
                     ? steamName
                     : slot.Name;
             RelaySavedSlot updated = slot with { Name = name };
@@ -123,7 +128,7 @@ internal static class RelaySaveSlots
         {
             bool isHost = player.NetId == host.NetId;
             string name = isHost
-                ? RelaySteamNames.LocalNickname ?? RelayConfig.EffectiveNickname
+                ? RelayConfig.EffectiveNickname
                 : ResolvePlayerName(player.NetId, ledgerNames);
             RelaySavedSlot slot = new(
                 isHost ? 1 : player.NetId,
@@ -409,15 +414,21 @@ internal static class RelaySaveSlots
         }
     }
 
+    internal static bool IsMissingPlayerName(string? name, ulong netId) =>
+        string.IsNullOrWhiteSpace(name) ||
+        name == netId.ToString(CultureInfo.InvariantCulture) ||
+        name == RelayText.GetForLanguage("zhs", "default.unknown") ||
+        name == RelayText.GetForLanguage("eng", "default.unknown");
+
     private static string ResolvePlayerName(ulong netId, IReadOnlyDictionary<ulong, string> ledger)
     {
+        if (ledger.TryGetValue(netId, out string? known) && !IsMissingPlayerName(known, netId))
+        {
+            return known;
+        }
         if (RelaySteamNames.TryGet(netId) is { } cachedSteamName)
         {
             return cachedSteamName;
-        }
-        if (ledger.TryGetValue(netId, out string? known) && !string.IsNullOrWhiteSpace(known))
-        {
-            return known;
         }
         try
         {
@@ -438,7 +449,7 @@ internal static class RelaySaveSlots
         return RelayText.Get("default.unknown");
     }
 
-    private static SerializableRun RemapPlayerId(SerializableRun run, ulong oldId, ulong newId)
+    internal static SerializableRun RemapPlayerId(SerializableRun run, ulong oldId, ulong newId)
     {
         JsonNode root = JsonNode.Parse(SaveManager.ToJson(run))
             ?? throw new InvalidDataException("无法读取多人存档 JSON。");

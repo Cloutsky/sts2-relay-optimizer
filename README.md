@@ -12,17 +12,17 @@
 
 ## 当前状态
 
-- 当前发布版本：`1.5.3`（断线重连与会话稳定性修复）
-- 已验证游戏版本：`0.115.0`
-- 当前服务器版本：`1.5.2`（纯 HTTP/WebSocket 中继）
+- 当前发布版本：`1.6.0`（返回多人游戏、再来一把与大厅工具）
+- 目标游戏版本：`0.115.0`
+- 当前服务器版本：`1.6.0`（纯 HTTP/WebSocket 中继）
 - DLL 内部客户端兼容版本：`1.4.0`
 - 中转协议版本：`4`
-- GitHub 服务器发布版：`v1.5.2`
+- GitHub 服务器发布版：`v1.6.0`
 - 最低游戏版本：`0.115.0`
 
 Steam 创意工坊发布游戏模组，服务器程序从 GitHub Release 单独下载。DLL 内部以 `1.4.0` 作为房间兼容版本。
 
-游戏仍处于抢先体验阶段。后续更新可能改变内部程序集并导致 Harmony 补丁失效；当前版本已针对 `0.115.0` 重新构建和验证。
+游戏仍处于抢先体验阶段。后续更新可能改变内部程序集并导致 Harmony 补丁失效。当前版本针对 `0.115.0` 构建。
 
 ## 快速开始
 
@@ -30,9 +30,9 @@ Steam 创意工坊发布游戏模组，服务器程序从 GitHub Release 单独�
 
 准备一台拥有公网 IP 或域名的 Windows/Linux 服务器。服务器只需对外开放 HTTP/WebSocket 端口，默认 `39000/TCP`。
 
-- [Windows 服务器发布包](https://github.com/Cloutsky/sts2-relay-optimizer/releases/download/server-v1.5.2/sts2_relay_server-windows-x64-1.5.2.zip)
-- [Linux 服务器发布包](https://github.com/Cloutsky/sts2-relay-optimizer/releases/download/server-v1.5.2/sts2_relay_server-linux-x64-1.5.2.zip)
-- [仓库内服务器归档](releases/server-v1.5.2/)
+- [Windows 服务器发布包](https://github.com/Cloutsky/sts2-relay-optimizer/releases/download/server-v1.6.0/sts2_relay_server-windows-x64-1.6.0.zip)
+- [Linux 服务器发布包](https://github.com/Cloutsky/sts2-relay-optimizer/releases/download/server-v1.6.0/sts2_relay_server-linux-x64-1.6.0.zip)
+- [仓库内服务器归档](releases/server-v1.6.0/)
 
 完整部署步骤见[玩家与服务器部署指南](docs/USAGE.md)。
 

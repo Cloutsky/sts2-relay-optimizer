@@ -11,6 +11,7 @@ internal sealed class RelayConfigData
 {
     public bool Enabled { get; set; }
     public bool ReconnectEnabled { get; set; }
+    public bool ShowSettlementOrder { get; set; } = true;
     public string ServerHost { get; set; } = string.Empty;
     public int ServerPort { get; set; } = 39000;
     public string Nickname { get; set; } = string.Empty;
@@ -60,6 +61,17 @@ internal static class RelayConfig
             lock (Sync)
             {
                 return _data.ReconnectEnabled;
+            }
+        }
+    }
+
+    public static bool ShowSettlementOrder
+    {
+        get
+        {
+            lock (Sync)
+            {
+                return _data.ShowSettlementOrder;
             }
         }
     }
@@ -164,6 +176,7 @@ internal static class RelayConfig
     public static void Save(
         bool enabled,
         bool reconnectEnabled,
+        bool showSettlementOrder,
         string serverHost,
         int serverPort,
         string nickname)
@@ -172,6 +185,7 @@ internal static class RelayConfig
         {
             _data.Enabled = enabled;
             _data.ReconnectEnabled = reconnectEnabled;
+            _data.ShowSettlementOrder = showSettlementOrder;
             if (TryNormalizeEndpoint(
                     serverHost,
                     Math.Clamp(serverPort, 1, 65535),

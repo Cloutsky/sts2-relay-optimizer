@@ -236,7 +236,7 @@ internal static class RelaySaveIdentity
         return playerId > 1;
     }
 
-    private static ulong? GetLocalSteamPlayerId()
+    internal static ulong? GetLocalSteamPlayerId()
     {
         try
         {
