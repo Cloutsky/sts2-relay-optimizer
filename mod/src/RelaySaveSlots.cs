@@ -309,7 +309,7 @@ internal static class RelaySaveSlots
                             NumberStyles.None,
                             CultureInfo.InvariantCulture,
                             out ulong netId) &&
-                        !string.IsNullOrWhiteSpace(slot.Name))
+                        RelayNameDirectory.IsDisplayName(slot.Name, netId))
                     {
                         loaded[netId] = slot.Name;
                     }
@@ -405,7 +405,7 @@ internal static class RelaySaveSlots
             foreach (RelaySavedSlotEntry slot in saved)
             {
                 if (ulong.TryParse(slot.NetId, out ulong netId) &&
-                    !string.IsNullOrWhiteSpace(slot.Name))
+                    RelayNameDirectory.IsDisplayName(slot.Name, netId))
                 {
                     names[netId] = slot.Name;
                 }
@@ -415,8 +415,7 @@ internal static class RelaySaveSlots
     }
 
     internal static bool IsMissingPlayerName(string? name, ulong netId) =>
-        string.IsNullOrWhiteSpace(name) ||
-        name == netId.ToString(CultureInfo.InvariantCulture) ||
+        !RelayNameDirectory.IsDisplayName(name, netId) ||
         name == RelayText.GetForLanguage("zhs", "default.unknown") ||
         name == RelayText.GetForLanguage("eng", "default.unknown");
 
@@ -429,22 +428,6 @@ internal static class RelaySaveSlots
         if (RelaySteamNames.TryGet(netId) is { } cachedSteamName)
         {
             return cachedSteamName;
-        }
-        try
-        {
-            if (SteamInitializer.Initialized)
-            {
-                string steamName = RelayConfig.SanitizeNickname(
-                    PlatformUtil.GetPlayerNameRaw(PlatformType.Steam, netId));
-                if (!string.IsNullOrWhiteSpace(steamName) &&
-                    !string.Equals(steamName, netId.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal))
-                {
-                    return steamName;
-                }
-            }
-        }
-        catch
-        {
         }
         return RelayText.Get("default.unknown");
     }

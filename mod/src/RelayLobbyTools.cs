@@ -1,4 +1,6 @@
 using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Godot;
@@ -6,14 +8,14 @@ using HarmonyLib;
 using MegaCrit.Sts2.Core.Audio.Debug;
 using MegaCrit.Sts2.Core.ControllerInput;
 using MegaCrit.Sts2.Core.Helpers;
-using MegaCrit.Sts2.Core.Localization;
 using MegaCrit.Sts2.Core.Modding;
 using MegaCrit.Sts2.Core.Multiplayer;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Multiplayer.Game.Lobby;
 using MegaCrit.Sts2.Core.Nodes.CommonUi;
 using MegaCrit.Sts2.Core.Nodes.Multiplayer;
-using MegaCrit.Sts2.Core.Nodes.Screens.CharacterSelect;
+using MegaCrit.Sts2.Core.Platform;
+using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.Nodes.Screens.Settings;
 
 namespace Sts2RelayOptimizer;
@@ -27,34 +29,46 @@ internal sealed class RelayLobbyTools
     private const int Cosmetic = 0;
     private const int Compatibility = 1;
     private const int Gameplay = 2;
-    private const ulong MapPingDebounceMs = 200;
     private static Texture2D? _modsIcon;
     private static Texture2D? _reminderIcon;
 
+    private static readonly ConditionalWeakTable<object, LobbyBinding> Bindings = new();
+    private static readonly ConditionalWeakTable<Button, RelayModPreview> Previews = new();
+    private static RelayLobbyTools? _active;
+
+    private sealed class LobbyBinding
+    {
+        internal RelayLobbyTools? Tools;
+        internal bool Closed;
+    }
+
     private readonly INetGameService _service;
-    private readonly RelayLobbyEndpoint _endpoint;
+    private readonly Func<IEnumerable<ulong>> _playerIds;
+    private readonly RelayLobbyChannel _channel;
     private readonly JsonArray _manifest;
-    private readonly Button _modsButton;
-    private readonly Button _remindButton;
-    private readonly Label? _reminderLabel;
+    private readonly Control _controls;
+    private readonly RelayLobbyEndpoint? _endpoint;
     private readonly CancellationTokenSource _lifetime = new();
-    private bool _requestInFlight;
-    private bool _pollAgain;
-    private bool _registered;
-    private bool _unsupported;
-    private ulong _nextReminderAt;
+    private readonly Dictionary<ulong, JsonObject> _manifests = new();
+    private ulong _retryPreviewAt;
+    private bool _publishingPreview;
+    private bool _previewRegistered;
+    private bool _manifestAcknowledged;
+    private bool _closed;
     private NGenericPopup? _modal;
     private VBoxContainer? _rows;
     private string? _lastSnapshot;
+    private string? _lastBroadcast;
 
-    internal static Action<JsonElement, RelayLobbyEndpoint> PrepareJoinPreview(Control screen)
+    internal static Action<JsonElement, RelayLobbyEndpoint> PrepareJoinPreview(Control screen, ulong localId)
     {
         const string buttonName = "RelayModPreview";
         Button button = screen.GetNodeOrNull<Button>(buttonName) ?? AddPreviewButton(screen, buttonName);
         button.Disabled = true;
-        if (button.HasMeta("preview"))
+        if (Previews.TryGetValue(button, out RelayModPreview? previous))
         {
-            button.RemoveMeta("preview");
+            previous.Close();
+            Previews.Remove(button);
         }
         return (players, endpoint) =>
         {
@@ -65,11 +79,12 @@ internal sealed class RelayLobbyTools
             JsonArray roster = (JsonArray)JsonNode.Parse(players.GetRawText())!;
             roster.Add(new JsonObject
             {
+                ["netId"] = localId.ToString(),
                 ["name"] = RelayConfig.EffectiveNickname,
                 ["mods"] = BuildLocalManifest()
             });
             button.Disabled = false;
-            _ = new RelayModPreview(button, endpoint, roster);
+            Previews.Add(button, new RelayModPreview(button, endpoint, roster, localId));
         };
     }
 
@@ -88,172 +103,314 @@ internal sealed class RelayLobbyTools
     }
 
     [HarmonyPatch]
-    private static class LobbyScreenInitializedPatch
+    private static class LobbyCreatedPatch
     {
         private static IEnumerable<MethodBase> TargetMethods() =>
-            new[]
-            {
-                AccessTools.Method(
-                    typeof(NCharacterSelectScreen),
-                    nameof(NCharacterSelectScreen.InitializeMultiplayerAsHost)),
-                AccessTools.Method(
-                    typeof(NCharacterSelectScreen),
-                    nameof(NCharacterSelectScreen.InitializeMultiplayerAsClient)),
-                AccessTools.Method(
-                    typeof(NMultiplayerLoadGameScreen),
-                    nameof(NMultiplayerLoadGameScreen.InitializeAsHost)),
-                AccessTools.Method(
-                    typeof(NMultiplayerLoadGameScreen),
-                    nameof(NMultiplayerLoadGameScreen.InitializeAsClient))
-            }.Where(method => method != null)!;
+            AccessTools.GetDeclaredConstructors(typeof(StartRunLobby))
+                .Concat(AccessTools.GetDeclaredConstructors(typeof(LoadRunLobby)));
 
-        private static void Postfix(Control __instance, object[] __args)
+        private static void Postfix(object __instance)
         {
-            if (__args.OfType<INetGameService>().FirstOrDefault() is not { } service)
+            switch (__instance)
             {
-                return;
+                case StartRunLobby lobby when lobby.LobbyListener is Control screen:
+                    Bind(lobby, screen, lobby.NetService, () => lobby.Players.Select(player => player.id));
+                    break;
+                case LoadRunLobby lobby when lobby.LobbyListener is Control screen:
+                    Bind(lobby, screen, lobby.NetService, () => lobby.PlayerIds);
+                    break;
             }
-            // The lobby objects do not receive their Godot screen in their constructors.
-            // These multiplayer initializers create the lobby for the screen that owns it.
-            Callable.From(() => Attach(__instance, service)).CallDeferred();
         }
     }
 
-    private static void Attach(Control screen, INetGameService service)
+    [HarmonyPatch]
+    private static class LobbyClosedPatch
     {
-        if (!GodotObject.IsInstanceValid(screen) || screen.HasNode(ControlsName))
+        private static IEnumerable<MethodBase> TargetMethods()
+        {
+            yield return AccessTools.Method(typeof(StartRunLobby), nameof(StartRunLobby.CleanUp));
+            yield return AccessTools.Method(typeof(LoadRunLobby), nameof(LoadRunLobby.CleanUp));
+        }
+
+        private static void Prefix(object __instance)
+        {
+            if (Bindings.TryGetValue(__instance, out LobbyBinding? binding))
+            {
+                binding.Closed = true;
+                binding.Tools?.Close();
+            }
+        }
+    }
+
+    private static void Bind(object lobby, Control screen, INetGameService service, Func<IEnumerable<ulong>> playerIds)
+    {
+        if (service is not (NetHostGameService or NetClientGameService) ||
+            !Bindings.TryAdd(lobby, new LobbyBinding()))
         {
             return;
         }
-        RelayLobbyEndpoint? endpoint = service switch
+
+        LobbyBinding binding = Bindings.GetOrCreateValue(lobby);
+        Callable.From(() =>
+        {
+            if (!binding.Closed && GodotObject.IsInstanceValid(screen) && !screen.IsQueuedForDeletion())
+            {
+                _active?.Close();
+                binding.Tools = _active = new RelayLobbyTools(screen, service, playerIds);
+            }
+        }).CallDeferred();
+    }
+
+    internal static bool TryGetPlayerName(PlatformType platform, ulong id, out string name)
+    {
+        name = string.Empty;
+        INetGameService? service = _active?._service ?? RunManager.Instance.NetService;
+        return service is { IsConnected: true } && service.Platform == platform &&
+               RelayLobbyChannel.TryGetName(service, id, out name);
+    }
+
+    private RelayLobbyTools(Control screen, INetGameService service, Func<IEnumerable<ulong>> playerIds)
+    {
+        _service = service;
+        _playerIds = playerIds;
+        _manifest = BuildLocalManifest();
+        _endpoint = service switch
         {
             NetClientGameService { NetClient: WebSocketNetClient client } => client.Runtime.LobbyEndpoint,
             NetHostGameService when RelayHostRuntime.Active is { } host &&
                                     ReferenceEquals(host.NetService, service) => host.LobbyEndpoint,
             _ => null
         };
-        if (endpoint?.Control != null)
-        {
-            _ = new RelayLobbyTools(screen, service, endpoint);
-        }
-    }
+        _channel = new RelayLobbyChannel(service, Receive);
+        _channel.Attach();
 
-    private RelayLobbyTools(Control screen, INetGameService service, RelayLobbyEndpoint endpoint)
-    {
-        _service = service;
-        _endpoint = endpoint;
-        _manifest = BuildLocalManifest();
-
-        Control controls = new()
+        _controls = new Control
         {
             Name = ControlsName,
             MouseFilter = Control.MouseFilterEnum.Ignore
         };
-        screen.AddChild(controls);
-        controls.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect);
+        screen.AddChild(_controls);
+        _controls.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect);
 
         _modsIcon ??= ReadNativeButtonTexture(NSettingsScreen.AssetPaths[0], "ModdingButton", "Image");
         _reminderIcon ??= ReadNativeButtonTexture("res://scenes/rooms/combat_room.tscn", "PingButton", "Visuals/Image");
-        _modsButton = CreateLobbyButton("lobby.mods", _modsIcon);
-        controls.AddChild(_modsButton);
-        _modsButton.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.BottomLeft);
-        _modsButton.OffsetLeft = 38;
-        _modsButton.OffsetTop = -99;
-        _modsButton.OffsetRight = 198;
-        _modsButton.OffsetBottom = -47;
+        Button modsButton = CreateLobbyButton("lobby.mods", _modsIcon);
+        modsButton.Name = "RelayMods";
+        _controls.AddChild(modsButton);
+        modsButton.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.BottomLeft);
+        modsButton.OffsetLeft = 38;
+        modsButton.OffsetTop = -99;
+        modsButton.OffsetRight = 238;
+        modsButton.OffsetBottom = -47;
+        modsButton.Pressed += OpenModList;
 
-        (_remindButton, _reminderLabel) = CreatePingButton(_reminderIcon);
-        controls.AddChild(_remindButton);
-        _remindButton.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.BottomRight);
-        _remindButton.OffsetLeft = -188;
-        _remindButton.OffsetTop = -108;
-        _remindButton.OffsetRight = -38;
-        _remindButton.OffsetBottom = -38;
-        SetReminderDisabled(true);
-        _remindButton.Hide();
-        _modsButton.Pressed += OpenModList;
-        _remindButton.Pressed += () => _ = TaskHelper.RunSafely(SendReminderAsync());
-        RelayControlConnection control = endpoint.Control!;
-        control.EventReceived += OnControlEvent;
+        Button remindButton = CreatePingButton(_reminderIcon);
+        remindButton.Name = "RelayRemind";
+        _controls.AddChild(remindButton);
+        remindButton.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.BottomRight);
+        remindButton.OffsetLeft = -188;
+        remindButton.OffsetTop = -108;
+        remindButton.OffsetRight = -38;
+        remindButton.OffsetBottom = -38;
+        remindButton.Pressed += () =>
+        {
+            PlayReminder();
+            _channel.Send(RelayLobbyChannel.Reminder);
+        };
 
-        Godot.Timer timer = new() { WaitTime = 2, Autostart = true };
-        controls.AddChild(timer);
-        timer.Timeout += () =>
-        {
-            if (controls.IsVisibleInTree() ||
-                _modal != null && GodotObject.IsInstanceValid(_modal))
-            {
-                _ = TaskHelper.RunSafely(PollAsync());
-            }
-        };
-        controls.TreeExiting += () =>
-        {
-            control.EventReceived -= OnControlEvent;
-            _lifetime.Cancel();
-            _lifetime.Dispose();
-            if (GodotObject.IsInstanceValid(_modal))
-            {
-                NModalContainer.Instance?.ClearIfOpen(_modal!);
-            }
-        };
-        _ = TaskHelper.RunSafely(PollAsync());
+        Godot.Timer timer = new() { WaitTime = 0.5, Autostart = true };
+        _controls.AddChild(timer);
+        timer.Timeout += UpdateRoster;
+        _controls.TreeExiting += () => Close(removeControls: false);
+        _service.Disconnected += OnDisconnected;
+        UpdateRoster();
     }
 
-    private void OnControlEvent(JsonElement message)
+    private void OnDisconnected(MegaCrit.Sts2.Core.Entities.Multiplayer.NetErrorInfo _) => Close();
+
+    private void Close(bool removeControls = true)
     {
-        if (RelayApi.ReadString(message, "event") != "lobby_reminder")
+        if (_closed)
         {
             return;
         }
-        Callable.From(() =>
+        _closed = true;
+        _channel.Detach();
+        _service.Disconnected -= OnDisconnected;
+        if (ReferenceEquals(_active, this))
         {
-            if (!_lifetime.IsCancellationRequested && _service.IsConnected &&
-                GodotObject.IsInstanceValid(_remindButton) && _remindButton.IsVisibleInTree())
-            {
-                NDebugAudioManager.Instance?.Play("map_ping.mp3", 1f, PitchVariance.Medium);
-            }
-        }).CallDeferred();
+            _active = null;
+        }
+        _lifetime.Cancel();
+        _lifetime.Dispose();
+        if (GodotObject.IsInstanceValid(_modal))
+        {
+            NModalContainer.Instance?.ClearIfOpen(_modal!);
+        }
+        if (removeControls && GodotObject.IsInstanceValid(_controls))
+        {
+            _controls.Hide();
+            _controls.QueueFree();
+        }
     }
 
-    private async Task SendReminderAsync()
+    private static void PlayReminder() =>
+        NDebugAudioManager.Instance?.Play("map_ping.mp3", 1f, PitchVariance.Medium);
+
+    private void Receive(byte kind, ulong senderId, JsonElement data)
     {
-        ulong now = Time.GetTicksMsec();
-        if (now < _nextReminderAt || _lifetime.IsCancellationRequested || !_service.IsConnected)
+        switch (kind)
+        {
+            case RelayLobbyChannel.Reminder:
+                PlayReminder();
+                if (_service is NetHostGameService)
+                {
+                    _channel.Send(RelayLobbyChannel.Reminder, except: senderId);
+                }
+                break;
+            case RelayLobbyChannel.Manifest when data.ValueKind == JsonValueKind.Object &&
+                 _playerIds().Contains(senderId):
+                _manifests[senderId] = ReadPlayerManifest(data);
+                _lastBroadcast = null;
+                UpdateRoster();
+                break;
+            case RelayLobbyChannel.Roster when data.ValueKind == JsonValueKind.Array:
+                _manifests.Clear();
+                foreach (JsonElement player in data.EnumerateArray())
+                {
+                    if (player.ValueKind == JsonValueKind.Object &&
+                        ulong.TryParse(RelayApi.ReadString(player, "netId"), out ulong id))
+                    {
+                        _manifests[id] = ReadPlayerManifest(player);
+                    }
+                }
+                _manifestAcknowledged = _manifests.TryGetValue(_service.NetId, out JsonObject? local) &&
+                                        local["mods"] is JsonArray;
+                UpdateRoster(publish: false);
+                break;
+        }
+    }
+
+    private static JsonObject ReadPlayerManifest(JsonElement player) => new()
+    {
+        ["name"] = RelayConfig.SanitizeNickname(RelayApi.ReadString(player, "name")),
+        ["mods"] = player.TryGetProperty("mods", out JsonElement mods) && mods.ValueKind == JsonValueKind.Array
+            ? JsonNode.Parse(mods.GetRawText())
+            : null
+    };
+
+    private static string GetName(JsonObject? player, ulong id)
+    {
+        string? name = (player?["name"] as JsonValue)?.TryGetValue<string>(out string? value) == true
+            ? RelayConfig.SanitizeNickname(value)
+            : null;
+        return RelayNameDirectory.IsDisplayName(name, id) ? name! : string.Empty;
+    }
+
+    private static bool TryGetPlayerId(JsonObject player, out ulong id) =>
+        ulong.TryParse((player["netId"] as JsonValue)?.ToString(), out id) && id != 0;
+
+    private void UpdateRoster() => UpdateRoster(publish: true);
+
+    private void UpdateRoster(bool publish)
+    {
+        if (_closed || !_service.IsConnected)
         {
             return;
         }
-        _nextReminderAt = now + MapPingDebounceMs;
-        JsonObject request = new()
+        ulong localId = _service.NetId;
+        ulong[] ids = _playerIds().Append(localId).Distinct().ToArray();
+        JsonObject local = new()
         {
-            ["action"] = "lobby_tools",
-            ["roomId"] = _endpoint.RoomId,
-            [_endpoint.TokenName] = _endpoint.Token,
-            ["remind"] = true
+            ["name"] = RelayConfig.EffectiveNickname,
+            ["mods"] = _manifest.DeepClone()
         };
+        if (_service is NetHostGameService)
+        {
+            foreach (ulong departed in _manifests.Keys.Except(ids).ToArray())
+            {
+                _manifests.Remove(departed);
+            }
+            _manifests[localId] = local;
+        }
+
+        _channel.SetNames(ids.Select(id => (id, GetName(id == localId ? local : _manifests.GetValueOrDefault(id), id))));
+        JsonArray roster = new();
+        foreach (ulong id in ids)
+        {
+            JsonObject? player = id == localId ? local : _manifests.GetValueOrDefault(id);
+            string name = GetName(player, id);
+            roster.Add(new JsonObject
+            {
+                ["netId"] = id.ToString(),
+                ["name"] = name.Length > 0 ? name : PlatformUtil.GetPlayerNameRaw(_service.Platform, id),
+                ["mods"] = player?["mods"]?.DeepClone()
+            });
+        }
+
+        string snapshot = roster.ToJsonString(RelayApi.JsonOptions);
+        if (_service is NetHostGameService && snapshot != _lastBroadcast)
+        {
+            _lastBroadcast = snapshot;
+            _channel.Send(RelayLobbyChannel.Roster, roster);
+        }
+        else if (_service is NetClientGameService && publish && !_manifestAcknowledged)
+        {
+            _channel.Send(RelayLobbyChannel.Manifest, local);
+        }
+        if (_rows is { } rows && GodotObject.IsInstanceValid(rows) && snapshot != _lastSnapshot)
+        {
+            _lastSnapshot = snapshot;
+            using JsonDocument document = JsonDocument.Parse(snapshot);
+            RenderModDifferences(rows, document.RootElement);
+        }
+        if (_endpoint != null && !_previewRegistered && !_publishingPreview && Time.GetTicksMsec() >= _retryPreviewAt)
+        {
+            _ = TaskHelper.RunSafely(RegisterPreviewAsync(_endpoint));
+        }
+    }
+
+    // The room browser's pre-join preview still reads the server directory.
+    private async Task RegisterPreviewAsync(RelayLobbyEndpoint endpoint)
+    {
+        _publishingPreview = true;
         try
         {
-            JsonElement response = await RelayApi.PostControlAsync(_endpoint.Host, _endpoint.Port, request, _lifetime.Token);
-            RelayApi.EnsureOk(response);
-        }
-        catch (Exception error) when (error is IOException or HttpRequestException or OperationCanceledException)
-        {
-            if (!_lifetime.IsCancellationRequested)
+            JsonObject request = new()
             {
-                RelayLog.Info($"准备大厅催促发送失败：{error.GetType().Name}");
-            }
+                ["action"] = "lobby_tools",
+                ["roomId"] = endpoint.RoomId,
+                [endpoint.TokenName] = endpoint.Token,
+                ["mods"] = _manifest.DeepClone()
+            };
+            JsonElement response = await RelayApi.PostControlAsync(endpoint.Host, endpoint.Port, request, _lifetime.Token);
+            RelayApi.EnsureOk(response);
+            _previewRegistered = true;
+        }
+        catch (RelayServerRejectedException error) when (error.Code == "unknown_action")
+        {
+            _previewRegistered = true;
+        }
+        catch (Exception error) when (error is IOException or HttpRequestException or OperationCanceledException or JsonException)
+        {
+            _retryPreviewAt = Time.GetTicksMsec() + 2_000;
+        }
+        finally
+        {
+            _publishingPreview = false;
         }
     }
 
-    private static (Button Button, Label? Label) CreatePingButton(Texture2D? texture)
+    private static Button CreatePingButton(Texture2D? texture)
     {
-        string text = new LocString("gameplay_ui", "PING_BUTTON").GetFormattedText();
+        string text = RelayText.Get("lobby.remind");
         Button button = RelaySettingsUi.MakeButton("lobby.remind");
         if (texture == null)
         {
             button.Text = text;
             button.CustomMinimumSize = new Vector2(150, 70);
             RelayText.ApplyFont(button);
-            return (button, null);
+            return button;
         }
 
         button.Text = string.Empty;
@@ -297,16 +454,7 @@ internal sealed class RelayLobbyTools
         label.AddThemeConstantOverride("shadow_outline_size", 12);
         button.AddChild(label);
         label.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect);
-        return (button, label);
-    }
-
-    private void SetReminderDisabled(bool disabled)
-    {
-        _remindButton.Disabled = disabled;
-        if (_reminderLabel != null)
-        {
-            _reminderLabel.Modulate = disabled ? StsColors.gray : StsColors.cream;
-        }
+        return button;
     }
 
     private static Button CreateLobbyButton(string key, Texture2D? icon)
@@ -337,16 +485,18 @@ internal sealed class RelayLobbyTools
         }
     }
 
-    private static JsonArray BuildLocalManifest() => new(ModManager.Mods
-        .Where(mod => mod.state == ModLoadState.Loaded && !string.IsNullOrWhiteSpace(mod.manifest?.id))
-        .Take(192)
-        .Select(mod =>
+    private static JsonArray BuildLocalManifest()
+    {
+        JsonArray result = new();
+        int bytesRemaining = RelayLobbyChannel.MaxManifestBytes - 512;
+        foreach (Mod mod in ModManager.Mods.Where(mod =>
+                     mod.state == ModLoadState.Loaded && !string.IsNullOrWhiteSpace(mod.manifest?.id)).Take(192))
         {
             ModManifest manifest = mod.manifest!;
             bool relay = manifest.id == "sts2_relay_optimizer";
             int kind = !relay && manifest.affectsGameplay ? Gameplay
                 : !relay && !manifest.hasDll && manifest.hasPck ? Cosmetic : Compatibility;
-            return (JsonNode)new JsonObject
+            JsonObject entry = new()
             {
                 ["id"] = manifest.id,
                 ["name"] = manifest.name ?? manifest.id,
@@ -354,78 +504,14 @@ internal sealed class RelayLobbyTools
                 ["kind"] = kind,
                 ["workshopId"] = mod.workshopId?.ToString()
             };
-        }).ToArray());
-
-    private async Task PollAsync()
-    {
-        if (_unsupported || _lifetime.IsCancellationRequested || !_service.IsConnected)
-        {
-            return;
-        }
-        if (_requestInFlight)
-        {
-            _pollAgain = true;
-            return;
-        }
-
-        _requestInFlight = true;
-        bool includeMods = _rows != null && GodotObject.IsInstanceValid(_rows);
-        try
-        {
-            JsonObject request = new()
+            bytesRemaining -= Encoding.UTF8.GetByteCount(entry.ToJsonString(RelayApi.JsonOptions)) + 1;
+            if (bytesRemaining < 0)
             {
-                ["action"] = "lobby_tools",
-                ["roomId"] = _endpoint.RoomId,
-                [_endpoint.TokenName] = _endpoint.Token,
-                ["includeMods"] = includeMods
-            };
-            if (!_registered)
-            {
-                request["mods"] = _manifest.DeepClone();
+                break;
             }
-            JsonElement response = await RelayApi.PostControlAsync(_endpoint.Host, _endpoint.Port, request, _lifetime.Token);
-            RelayApi.EnsureOk(response);
-            if (_lifetime.IsCancellationRequested)
-            {
-                return;
-            }
-            _registered = true;
-            _remindButton.Visible = RelayApi.ReadBool(response, "featuresEnabled");
-            SetReminderDisabled(!RelayApi.ReadBool(response, "canRemind"));
-            if (_rows is { } rows && GodotObject.IsInstanceValid(rows) &&
-                response.TryGetProperty("players", out JsonElement players))
-            {
-                string snapshot = players.GetRawText();
-                if (snapshot != _lastSnapshot)
-                {
-                    _lastSnapshot = snapshot;
-                    RenderModDifferences(rows, players);
-                }
-            }
+            result.Add(entry);
         }
-        catch (RelayServerRejectedException error) when (error.Code == "unknown_action")
-        {
-            _unsupported = true;
-            ShowListStatus("lobby.unsupported");
-        }
-        catch (Exception error) when (error is RelayServerRejectedException or HttpRequestException or IOException or OperationCanceledException)
-        {
-            if (!_lifetime.IsCancellationRequested)
-            {
-                SetReminderDisabled(true);
-                ShowListStatus("lobby.connection_lost");
-            }
-        }
-        finally
-        {
-            _requestInFlight = false;
-            bool pollAgain = _pollAgain;
-            _pollAgain = false;
-            if (pollAgain && !_unsupported && !_lifetime.IsCancellationRequested && _service.IsConnected)
-            {
-                _ = TaskHelper.RunSafely(PollAsync());
-            }
-        }
+        return result;
     }
 
     private void OpenModList()
@@ -434,8 +520,7 @@ internal sealed class RelayLobbyTools
         {
             _rows = rows;
             _lastSnapshot = null;
-            ShowListStatus(_unsupported ? "lobby.unsupported" : "lobby.loading");
-            _ = TaskHelper.RunSafely(PollAsync());
+            UpdateRoster();
         }, () =>
         {
             _rows = null;
@@ -510,48 +595,46 @@ internal sealed class RelayLobbyTools
         return modal;
     }
 
-    private void ShowListStatus(string key)
-    {
-        if (_rows is not { } rows || !GodotObject.IsInstanceValid(rows))
-        {
-            return;
-        }
-        ClearRows(rows);
-        _lastSnapshot = null;
-        rows.AddChild(MakeLabel(RelayText.Get(key)));
-    }
-
     private static void RenderModDifferences(VBoxContainer rows, JsonElement roster)
     {
         ClearRows(rows);
         List<(string Name, Dictionary<string, LobbyMod>? Mods)> players = roster.EnumerateArray()
-            .Select(player => (RelayApi.ReadString(player, "name"), ReadMods(player))).ToList();
+            .Where(player => player.ValueKind == JsonValueKind.Object)
+            .Select(player =>
+            {
+                ulong.TryParse(RelayApi.ReadString(player, "netId"), out ulong id);
+                string name = RelayApi.ReadString(player, "name");
+                return (RelayNameDirectory.IsDisplayName(name, id) ? name : RelayText.Get("default.player"), ReadMods(player));
+            }).ToList();
         var comparable = players.Where(player => player.Mods != null).ToList();
         string[] unavailable = players.Where(player => player.Mods == null).Select(player => player.Name).ToArray();
         if (unavailable.Length > 0)
         {
             rows.AddChild(MakeLabel(RelayText.Get("lobby.no_manifest", string.Join(", ", unavailable))));
         }
+        foreach ((string name, Dictionary<string, LobbyMod>? mods) in comparable)
+        {
+            rows.AddChild(MakeLabel(name, new Color("d9b875"), 21));
+            if (mods!.Count == 0)
+            {
+                rows.AddChild(MakeLabel(RelayText.Get("lobby.empty_manifest"), size: 19));
+            }
+            foreach (LobbyMod mod in mods.Values.OrderBy(mod => mod.Name, StringComparer.CurrentCultureIgnoreCase))
+            {
+                Color color = new(mod.Kind switch
+                {
+                    Gameplay => "ff8c83",
+                    Compatibility => "ffb077",
+                    _ => "f4dc86"
+                });
+                rows.AddChild(MakeLabel($"  {mod.Name}  {mod.Version}", color, 19));
+            }
+        }
         if (comparable.Count < 2)
         {
-            rows.AddChild(MakeLabel(RelayText.Get("lobby.need_players")));
-            foreach ((string name, Dictionary<string, LobbyMod>? mods) in comparable)
-            {
-                rows.AddChild(MakeLabel(name, new Color("d9b875"), 21));
-                foreach (LobbyMod mod in mods!.Values
-                             .OrderBy(mod => mod.Name, StringComparer.CurrentCultureIgnoreCase))
-                {
-                    Color color = new(mod.Kind switch
-                    {
-                        Gameplay => "ff8c83",
-                        Compatibility => "ffb077",
-                        _ => "f4dc86"
-                    });
-                    rows.AddChild(MakeLabel($"  {mod.Name}  {mod.Version}", color, 19));
-                }
-            }
             return;
         }
+        rows.AddChild(new HSeparator());
 
         List<(LobbyMod Mod, int Severity)> differences = new();
         foreach (string id in comparable.SelectMany(player => player.Mods!.Keys).Distinct(StringComparer.OrdinalIgnoreCase))
@@ -613,6 +696,8 @@ internal sealed class RelayLobbyTools
         private readonly Button _button;
         private readonly RelayLobbyEndpoint _endpoint;
         private readonly JsonArray _initialRoster;
+        private readonly ulong _localId;
+        private readonly Godot.Timer _timer;
         private readonly CancellationTokenSource _lifetime = new();
         private bool _requestInFlight;
         private bool _pollAgain;
@@ -624,30 +709,38 @@ internal sealed class RelayLobbyTools
         internal RelayModPreview(
             Button button,
             RelayLobbyEndpoint endpoint,
-            JsonArray initialRoster)
+            JsonArray initialRoster,
+            ulong localId)
         {
             _button = button;
             _endpoint = endpoint;
             _initialRoster = initialRoster;
+            _localId = localId;
             button.Pressed += Open;
-            Godot.Timer timer = new() { WaitTime = 1, Autostart = true };
-            button.AddChild(timer);
-            timer.Timeout += () =>
+            _timer = new Godot.Timer { WaitTime = 1, Autostart = true };
+            button.AddChild(_timer);
+            _timer.Timeout += () =>
             {
                 if (_modal != null && GodotObject.IsInstanceValid(_modal))
                 {
                     _ = TaskHelper.RunSafely(PollAsync());
                 }
             };
-            button.TreeExiting += () =>
+            button.TreeExiting += Close;
+        }
+
+        internal void Close()
+        {
+            _button.Pressed -= Open;
+            _button.TreeExiting -= Close;
+            _timer.Stop();
+            _timer.QueueFree();
+            _lifetime.Cancel();
+            _lifetime.Dispose();
+            if (GodotObject.IsInstanceValid(_modal))
             {
-                _lifetime.Cancel();
-                _lifetime.Dispose();
-                if (GodotObject.IsInstanceValid(_modal))
-                {
-                    NModalContainer.Instance?.ClearIfOpen(_modal!);
-                }
-            };
+                NModalContainer.Instance?.ClearIfOpen(_modal!);
+            }
         }
 
         private void Open()
@@ -693,7 +786,7 @@ internal sealed class RelayLobbyTools
                     ["roomId"] = _endpoint.RoomId,
                     [_endpoint.TokenName] = _endpoint.Token,
                     ["includeMods"] = true,
-                    ["mods"] = BuildLocalManifest()
+                    ["mods"] = _initialRoster[^1]!["mods"]!.DeepClone()
                 };
                 JsonElement response = await RelayApi.PostControlAsync(
                     _endpoint.Host, _endpoint.Port, request, _lifetime.Token);
@@ -708,27 +801,24 @@ internal sealed class RelayLobbyTools
                 if (snapshot != _lastSnapshot)
                 {
                     _lastSnapshot = snapshot;
-                    RenderModDifferences(rows, players);
+                    JsonArray roster = (JsonArray)JsonNode.Parse(snapshot)!;
+                    if (!roster.OfType<JsonObject>().Any(player => TryGetPlayerId(player, out ulong id) && id == _localId))
+                    {
+                        roster.Add(_initialRoster[^1]!.DeepClone());
+                    }
+                    using JsonDocument document = JsonDocument.Parse(roster.ToJsonString(RelayApi.JsonOptions));
+                    RenderModDifferences(rows, document.RootElement);
+                    SetFeedback(string.Empty);
                 }
             }
             catch (RelayServerRejectedException error) when (error.Code == "unknown_action")
             {
                 _unsupported = true;
-                ShowStatus("lobby.unsupported");
+                SetFeedback(RelayText.Get("lobby.unsupported"));
             }
-            catch (RelayServerRejectedException error) when (error.Code == "bad_request")
+            catch (Exception error) when (error is IOException or HttpRequestException or OperationCanceledException or JsonException)
             {
-                if (!_lifetime.IsCancellationRequested)
-                {
-                    ShowStatus("lobby.loading");
-                }
-            }
-            catch (Exception error) when (error is RelayServerRejectedException or HttpRequestException or IOException or OperationCanceledException)
-            {
-                if (!_lifetime.IsCancellationRequested)
-                {
-                    ShowStatus("lobby.connection_lost");
-                }
+                SetFeedback(RelayText.Get("lobby.connection_lost"));
             }
             finally
             {
@@ -742,15 +832,13 @@ internal sealed class RelayLobbyTools
             }
         }
 
-        private void ShowStatus(string key)
+        private void SetFeedback(string text)
         {
-            if (_rows is not { } rows || !GodotObject.IsInstanceValid(rows))
+            if (_rows is { } rows && GodotObject.IsInstanceValid(rows) &&
+                rows.GetParent().GetParent().GetNodeOrNull<Label>("Feedback") is { } feedback)
             {
-                return;
+                feedback.Text = text;
             }
-            ClearRows(rows);
-            _lastSnapshot = null;
-            rows.AddChild(MakeLabel(RelayText.Get(key)));
         }
     }
 
@@ -763,14 +851,22 @@ internal sealed class RelayLobbyTools
             return null;
         }
         Dictionary<string, LobbyMod> values = new(StringComparer.OrdinalIgnoreCase);
-        foreach (JsonElement item in mods.EnumerateArray())
+        foreach (JsonElement item in mods.EnumerateArray().Take(192))
         {
+            if (item.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
             string id = RelayApi.ReadString(item, "id");
+            if (string.IsNullOrWhiteSpace(id))
+            {
+                continue;
+            }
             string name = RelayApi.ReadString(item, "name");
             string version = RelayApi.ReadString(item, "version");
             ulong.TryParse(RelayApi.ReadString(item, "workshopId"), out ulong workshopId);
             values[id] = new LobbyMod(id, name.Length > 0 ? name : id,
-                version.Length > 0 ? version : "?", item.GetProperty("kind").GetInt32(), workshopId);
+                version.Length > 0 ? version : "?", RelayApi.ReadInt(item, "kind", Compatibility), workshopId);
         }
         return values;
     }

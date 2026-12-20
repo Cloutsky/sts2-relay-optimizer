@@ -1,16 +1,12 @@
-using System.Diagnostics;
 using System.Text.Json.Nodes;
 
 namespace Sts2RelayServer;
 
 internal sealed partial class WebRelayServer
 {
-    private static readonly TimeSpan MapPingDebounce = TimeSpan.FromMilliseconds(200);
-
     private sealed class LobbyMember
     {
         public JsonArray? Mods { get; set; }
-        public long LastReminder { get; set; }
     }
 
     private JsonObject UpdateLobbyTools(JsonObject request)
@@ -25,28 +21,24 @@ internal sealed partial class WebRelayServer
                 return Error("准备大厅已关闭", "room_closed");
             }
 
-            LobbyMember? member = string.Equals(hostToken, room.HostToken, StringComparison.Ordinal)
-                ? room.HostLobbyMember
-                : room.Clients.FirstOrDefault(client => client.Data != null &&
-                    string.Equals(clientToken, client.ClientToken, StringComparison.Ordinal))?.LobbyMember;
+            bool isHost = string.Equals(hostToken, room.HostToken, StringComparison.Ordinal);
+            ClientState? client = isHost ? null : room.Clients.FirstOrDefault(candidate =>
+                string.Equals(clientToken, candidate.ClientToken, StringComparison.Ordinal));
+            LobbyMember? member = isHost ? room.HostLobbyMember : client?.LobbyMember;
             if (member == null)
             {
                 return Error("玩家不在准备大厅内", "bad_request");
             }
 
+            bool active = isHost || client?.Data != null;
             if (request["mods"] is JsonArray mods)
             {
                 member.Mods = ReadLobbyMods(mods);
             }
-            bool featuresEnabled = HasMatchingFeatures(room);
-            bool canRemind = featuresEnabled && room.Clients.Any(client => client.Data != null);
-            long now = Stopwatch.GetTimestamp();
-            if (ReadBool(request, "remind") && canRemind &&
-                (member.LastReminder == 0 || Stopwatch.GetElapsedTime(member.LastReminder, now) >= MapPingDebounce))
+            if (ReadBool(request, "remind") && active)
             {
-                member.LastReminder = now;
-                List<ControlSession> recipients = room.Clients.Where(client => client.Data != null)
-                    .Select(client => client.Control).OfType<ControlSession>().ToList();
+                List<ControlSession> recipients = room.Clients.Where(candidate => candidate.Data != null)
+                    .Select(candidate => candidate.Control).OfType<ControlSession>().ToList();
                 if (room.HostControl is { } hostControl)
                 {
                     recipients.Add(hostControl);
@@ -57,8 +49,8 @@ internal sealed partial class WebRelayServer
             JsonObject response = new()
             {
                 ["ok"] = true,
-                ["featuresEnabled"] = featuresEnabled,
-                ["canRemind"] = canRemind
+                ["featuresEnabled"] = true,
+                ["canRemind"] = active
             };
             if (ReadBool(request, "includeMods"))
             {

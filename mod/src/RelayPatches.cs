@@ -10,6 +10,7 @@ using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.Screens.MainMenu;
 using MegaCrit.Sts2.Core.Platform;
 using MegaCrit.Sts2.Core.Platform.Steam;
+using MegaCrit.Sts2.Core.Runs;
 
 namespace Sts2RelayOptimizer;
 
@@ -22,6 +23,12 @@ internal static class RelayPatches
 
         private static void Postfix(ref PeerVersionInfo __result)
         {
+            __result.otherMods ??= new List<string>();
+            if (!__result.otherMods.Contains(RelayLobbyChannel.Capability, StringComparer.Ordinal))
+            {
+                __result.otherMods.Add(RelayLobbyChannel.Capability);
+            }
+
             List<string>? gameplayMods = __result.gameplayAffectingMods;
             if (gameplayMods == null)
             {
@@ -174,18 +181,10 @@ internal static class RelayPatches
             ulong playerId,
             ref string __result)
         {
-            if (RelaySaveIdentity.TryGetHistoryPlayerName(
-                    playerId,
-                    out string historyName))
+            if (RelaySaveIdentity.TryGetHistoryPlayerName(playerId, out string historyName) &&
+                RelayNameDirectory.IsDisplayName(historyName, playerId))
             {
                 __result = historyName;
-                return false;
-            }
-
-            if (platformType == PlatformType.None &&
-                RelayNameDirectory.TryGet(playerId, out string name))
-            {
-                __result = name;
                 return false;
             }
 
@@ -195,22 +194,44 @@ internal static class RelayPatches
                 return false;
             }
 
+            if (platformType == PlatformType.None && RelayNameDirectory.TryGet(playerId, out string relayName))
+            {
+                __result = relayName;
+                return false;
+            }
+
+            if (RelayLobbyTools.TryGetPlayerName(platformType, playerId, out string name))
+            {
+                __result = name;
+                return false;
+            }
+
             if (RelaySteamNames.TryGet(playerId) is { } steamName)
             {
                 __result = steamName;
                 return false;
             }
 
-            if (RelayConfig.IsUsable &&
-                platformType == PlatformType.None &&
-                playerId == 1)
-            {
-                __result = RelayConfig.EffectiveNickname;
-                return false;
-            }
             return true;
         }
+
+        private static void Postfix(ulong playerId, ref string __result)
+        {
+            if (RelayNameDirectory.IsDisplayName(__result, playerId))
+            {
+                return;
+            }
+
+            RelaySteamNames.RequestInformation(playerId);
+            __result = RelayText.Get("default.player");
+            if (RunManager.Instance.DebugOnlyGetState() is { } run)
+            {
+                int position = RelaySettlementOrder.GetSettlementPosition(run.Players, playerId);
+                if (position > 0)
+                {
+                    __result = RelayText.Get("default.player_number", position);
+                }
+            }
+        }
     }
-
 }
-

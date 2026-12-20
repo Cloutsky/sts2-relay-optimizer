@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.RegularExpressions;
 using Godot;
 using MegaCrit.Sts2.Core.Localization;
 using MegaCrit.Sts2.Core.Localization.Fonts;
@@ -11,6 +12,7 @@ internal static class RelayText
         new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["default.player"] = "Player",
+            ["default.player_number"] = "Player {0}",
             ["default.unknown"] = "Unknown",
             ["room.name"] = "{0}'s Room",
             ["room.mode.reconnect"] = "Rejoin",
@@ -75,11 +77,10 @@ internal static class RelayText
             ["lobby.mods"] = "Compare Mods",
             ["lobby.remind"] = "Remind Players",
             ["lobby.close"] = "Close",
-            ["lobby.loading"] = "Getting the lobby’s mod lists…",
             ["lobby.unsupported"] = "This relay server does not support lobby tools.",
             ["lobby.connection_lost"] = "Could not get the mod lists. Retrying…",
             ["lobby.no_manifest"] = "Mod list unavailable for {0}.",
-            ["lobby.need_players"] = "Waiting for another player’s mod list.",
+            ["lobby.empty_manifest"] = "No mods loaded.",
             ["lobby.no_differences"] = "The available mod lists match.",
             ["lobby.gameplay"] = "Gameplay difference",
             ["lobby.compatibility"] = "Version or compatibility difference",
@@ -163,6 +164,7 @@ internal static class RelayText
         new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["default.player"] = "玩家",
+            ["default.player_number"] = "玩家 {0}",
             ["default.unknown"] = "未知",
             ["room.name"] = "{0}的房间",
             ["room.mode.reconnect"] = "重连",
@@ -227,11 +229,10 @@ internal static class RelayText
             ["lobby.mods"] = "查看 Mod 列表",
             ["lobby.remind"] = "催促准备",
             ["lobby.close"] = "关闭",
-            ["lobby.loading"] = "正在读取队友的 Mod 列表……",
             ["lobby.unsupported"] = "此中转服务器暂不支持准备大厅功能。",
             ["lobby.connection_lost"] = "无法读取 Mod 列表，正在重试……",
             ["lobby.no_manifest"] = "暂未收到以下玩家的 Mod 列表 · {0}",
-            ["lobby.need_players"] = "正在等待另一名玩家的 Mod 列表。",
+            ["lobby.empty_manifest"] = "未加载模组。",
             ["lobby.no_differences"] = "已收到的 Mod 列表一致。",
             ["lobby.gameplay"] = "玩法差异",
             ["lobby.compatibility"] = "版本或兼容性差异",
@@ -309,6 +310,7 @@ internal static class RelayText
         new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["default.player"] = "玩家",
+            ["default.player_number"] = "玩家 {0}",
             ["settings.button"] = "連線最佳化設定",
             ["settings.button.tooltip"] = "設定自訂伺服器、斷線重連和連線暱稱",
             ["settings.title"] = "連線最佳化",
@@ -383,11 +385,10 @@ internal static class RelayText
             ["lobby.mods"] = "檢視 Mod 清單",
             ["lobby.remind"] = "催促準備",
             ["lobby.close"] = "關閉",
-            ["lobby.loading"] = "正在讀取隊友的 Mod 清單……",
             ["lobby.unsupported"] = "此中繼伺服器暫不支援準備大廳功能。",
             ["lobby.connection_lost"] = "無法讀取 Mod 清單，正在重試……",
             ["lobby.no_manifest"] = "暫未收到以下玩家的 Mod 清單 · {0}",
-            ["lobby.need_players"] = "正在等待另一名玩家的 Mod 清單。",
+            ["lobby.empty_manifest"] = "未載入模組。",
             ["lobby.no_differences"] = "已收到的 Mod 清單一致。",
             ["lobby.gameplay"] = "玩法差異",
             ["lobby.compatibility"] = "版本或相容性差異",
@@ -446,7 +447,7 @@ internal static class RelayText
             return GetForLanguage(language, key);
         }
         return UsesChinese(language)
-            ? fallback ?? GetForLanguage(language, "api.rejected")
+            ? SafeMessageForLanguage(language, fallback ?? GetForLanguage(language, "api.rejected"))
             : GetForLanguage(language, "api.rejected");
     }
 
@@ -465,7 +466,8 @@ internal static class RelayText
         }
         return !UsesChinese(language) && ContainsChinese(message)
             ? GetForLanguage(language ?? "eng", "rejoin.technical_detail")
-            : message;
+            : Regex.Replace(message, @"(?i)STEAM_\d+:\d+:\d+|\[U:1:\d+\]|(?<![0-9])[0-9]{16,20}(?![0-9])",
+                GetForLanguage(language, "default.player"));
     }
 
     public static string ExceptionDetail(Exception error) =>

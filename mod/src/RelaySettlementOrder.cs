@@ -1,21 +1,19 @@
 using System.Globalization;
 using Godot;
 using HarmonyLib;
+using MegaCrit.Sts2.addons.mega_text;
 using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Nodes.Multiplayer;
 using MegaCrit.Sts2.Core.Runs;
+using MegaCrit.Sts2.Core.Platform;
 
 namespace Sts2RelayOptimizer;
 
 internal static class RelaySettlementOrder
 {
     private const string BadgeName = "RelaySettlementOrder";
-    private const float BadgeSize = 31;
-    private const float BadgeTop = 20;
-    private const float RowLeadingGutter = 36;
-
-    private sealed record Badge(PanelContainer Frame, Label Number);
+    private sealed record Badge(MegaLabel Nameplate, Label Number);
 
     [HarmonyPatch(typeof(NMultiplayerPlayerStateContainer), nameof(NMultiplayerPlayerStateContainer.Initialize))]
     private static class PlayerListPatch
@@ -39,48 +37,25 @@ internal static class RelaySettlementOrder
         Dictionary<ulong, Badge> badges = new();
         foreach (NMultiplayerPlayerState row in container.GetChildren().OfType<NMultiplayerPlayerState>())
         {
-            if (row.HasNode(BadgeName))
+            MegaLabel nameplate = row.GetNode<MegaLabel>("%NameplateLabel");
+            Control parent = (Control)nameplate.GetParent();
+            if (parent.HasNode(BadgeName))
             {
                 continue;
             }
-
-            PanelContainer frame = new()
-            {
-                Name = BadgeName,
-                MouseFilter = Control.MouseFilterEnum.Ignore,
-                Visible = false,
-                ZIndex = 2
-            };
-            row.AddChild(frame);
-            frame.OffsetLeft = 0;
-            frame.OffsetTop = BadgeTop;
-            frame.OffsetRight = BadgeSize;
-            frame.OffsetBottom = BadgeTop + BadgeSize;
             Label number = new()
             {
+                Name = BadgeName,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
                 MouseFilter = Control.MouseFilterEnum.Ignore
             };
-            number.AddThemeFontSizeOverride("font_size", 19);
+            number.AddThemeFontSizeOverride("font_size", 18);
             ApplySansSerifFont(number);
-            frame.AddChild(number);
-
-            // The native row starts its portrait at x=14. Reserve a leading gutter
-            // so the outer-left order badge never covers any native player content.
-            Control[] nativeContent =
-            {
-                row.GetNode<Control>("%CharacterIcon"),
-                row.GetNode<Control>("TopInfoContainer"),
-                row.GetNode<Control>("%HealthBar")
-            };
-            foreach (Control content in nativeContent)
-            {
-                content.Position += Vector2.Right * RowLeadingGutter;
-            }
-            // Let the native reticle and hitbox widen to include the shifted row.
-            row.CallDeferred("UpdateSelectionReticleWidth");
-            badges[row.Player.NetId] = new Badge(frame, number);
+            parent.AddChild(number);
+            parent.MoveChild(number, nameplate.GetIndex());
+            nameplate.VisibilityChanged += () => number.Visible = nameplate.Visible && RelayConfig.ShowSettlementOrder;
+            badges[row.Player.NetId] = new Badge(nameplate, number);
         }
 
         if (badges.Count == 0)
@@ -88,64 +63,47 @@ internal static class RelaySettlementOrder
             return;
         }
 
-        StyleBoxFlat ordinary = RelaySettingsUi.MakeStyle(new Color("22292d"), new Color("ad9772"), 3, 1);
-        StyleBoxFlat extra = RelaySettingsUi.MakeStyle(new Color("f4cd73"), new Color("fff0b8"), 3, 1);
-        StyleBoxFlat inactive = RelaySettingsUi.MakeStyle(new Color("22292d"), new Color("665f54"), 3, 1);
         // Native navigation enumerates the direct children of the player list as player rows.
-        Godot.Timer timer = new() { WaitTime = 0.12, Autostart = true };
-        badges.Values.First().Frame.AddChild(timer);
+        Godot.Timer timer = new() { WaitTime = 0.2, Autostart = true };
+        badges.Values.First().Number.AddChild(timer);
         timer.Timeout += Refresh;
         Refresh();
 
         void Refresh()
         {
             CombatManager manager = CombatManager.Instance;
-            CombatState? combat = RelayConfig.ShowSettlementOrder && manager.IsInProgress &&
+            CombatState? combat = manager.IsInProgress &&
                                   ReferenceEquals(RunManager.Instance.DebugOnlyGetState(), runState)
                 ? manager.DebugOnlyGetState()
                 : null;
-            if (combat == null)
-            {
-                foreach (Badge badge in badges.Values)
-                {
-                    if (GodotObject.IsInstanceValid(badge.Frame))
-                    {
-                        badge.Frame.Hide();
-                    }
-                }
-                return;
-            }
-
-            // Use the same ordered list as CombatManager's normal end-of-turn phases, not the UI order.
-            IReadOnlyList<Player> players = combat.Players;
-            IReadOnlyList<Player> extraPlayers = combat.CurrentSide == CombatSide.Player
+            IReadOnlyList<Player> players = combat?.Players ?? runState.Players;
+            IReadOnlyList<Player> extraPlayers = combat?.CurrentSide == CombatSide.Player
                 ? manager.PlayersTakingExtraTurn
                 : Array.Empty<Player>();
             foreach ((ulong id, Badge badge) in badges)
             {
-                if (!GodotObject.IsInstanceValid(badge.Frame))
+                if (!GodotObject.IsInstanceValid(badge.Number))
                 {
                     continue;
                 }
                 int position = GetSettlementPosition(players, id);
-                badge.Frame.Visible = position > 0;
                 if (position == 0)
                 {
-                    continue;
+                    position = GetSettlementPosition(runState.Players, id);
                 }
-                string number = position.ToString(CultureInfo.InvariantCulture);
-                if (badge.Number.Text != number)
+                badge.Number.Visible = RelayConfig.ShowSettlementOrder && badge.Nameplate.Visible && position > 0;
+                badge.Number.Text = position.ToString(CultureInfo.InvariantCulture);
+                badge.Number.Modulate = extraPlayers.Count == 0 ? new Color("f2e2c3")
+                    : extraPlayers.Any(player => player.NetId == id) ? new Color("ffd976")
+                    : new Color("aba59b");
+
+                if (RunManager.Instance.NetService is { } service)
                 {
-                    badge.Number.Text = number;
-                }
-                bool participating = extraPlayers.Any(player => player.NetId == id);
-                StyleBoxFlat style = extraPlayers.Count == 0 ? ordinary : participating ? extra : inactive;
-                if (badge.Frame.GetThemeStylebox("panel") != style)
-                {
-                    badge.Frame.AddThemeStyleboxOverride("panel", style);
-                    badge.Number.Modulate = participating
-                        ? new Color("2c231a")
-                        : extraPlayers.Count > 0 ? new Color("aba59b") : new Color("f2e2c3");
+                    string name = PlatformUtil.GetPlayerNameRaw(service.Platform, id);
+                    if (badge.Nameplate.Text != name)
+                    {
+                        badge.Nameplate.SetTextAutoSize(name);
+                    }
                 }
             }
         }

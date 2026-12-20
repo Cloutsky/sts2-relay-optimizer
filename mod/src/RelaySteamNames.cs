@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.Globalization;
 using Steamworks;
 
 namespace Sts2RelayOptimizer;
@@ -137,9 +136,7 @@ internal static class RelaySteamNames
     private static string? SanitizeSteamName(string? value, ulong netId)
     {
         string name = RelayConfig.SanitizeNickname(value);
-        if (string.IsNullOrWhiteSpace(name) ||
-            string.Equals(name, netId.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal) ||
-            string.Equals(name, "[unknown]", StringComparison.OrdinalIgnoreCase))
+        if (!RelayNameDirectory.IsDisplayName(name, netId))
         {
             return null;
         }

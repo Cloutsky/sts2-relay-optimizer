@@ -1507,11 +1507,21 @@ try {
         nickname = 'Reminder Client'
         netId = '880000000000000001'
         modVersion = '1.4.0'
-        featureVersion = 'smoke-lobby-tools'
+        featureVersion = 'smoke-lobby-mixed'
         reconnectEnabled = $true
     }
     if (-not $reminderJoin.ok) {
         throw "Lobby reminder client join failed: $($reminderJoin.error)"
+    }
+    $pendingPreview = Invoke-Control @{
+        action = 'lobby_tools'
+        roomId = $reminderRoom.roomId
+        clientToken = $reminderJoin.clientToken
+        includeMods = $true
+    }
+    if (-not $pendingPreview.ok -or $pendingPreview.canRemind -or
+        @($pendingPreview.players).Count -ne 1 -or $pendingPreview.players[0].name -ne 'Reminder Host') {
+        throw 'Pending client could not preview the current lobby before its data connection.'
     }
     $reminderClientData = [Net.WebSockets.ClientWebSocket]::new()
     $null = $reminderClientData.ConnectAsync(
@@ -1596,17 +1606,21 @@ try {
     $null = Receive-UntilEvent $reminderHostControl $buffer 'lobby_reminder' 3000
     $null = Receive-UntilEvent $reminderClientControl $buffer 'lobby_reminder' 3000
 
-    $clientReminder = Invoke-Control @{
-        action = 'lobby_tools'
-        roomId = $reminderRoom.roomId
-        clientToken = $reminderJoin.clientToken
-        remind = $true
+    for ($i = 0; $i -lt 2; $i++) {
+        $clientReminder = Invoke-Control @{
+            action = 'lobby_tools'
+            roomId = $reminderRoom.roomId
+            clientToken = $reminderJoin.clientToken
+            remind = $true
+        }
+        if (-not $clientReminder.ok -or -not $clientReminder.featuresEnabled -or -not $clientReminder.canRemind) {
+            throw "Client could not use lobby reminder: $($clientReminder | ConvertTo-Json -Compress)"
+        }
     }
-    if (-not $clientReminder.ok -or -not $clientReminder.featuresEnabled -or -not $clientReminder.canRemind) {
-        throw "Client could not use lobby reminder: $($clientReminder | ConvertTo-Json -Compress)"
+    for ($i = 0; $i -lt 2; $i++) {
+        $null = Receive-UntilEvent $reminderHostControl $buffer 'lobby_reminder' 3000
+        $null = Receive-UntilEvent $reminderClientControl $buffer 'lobby_reminder' 3000
     }
-    $null = Receive-UntilEvent $reminderHostControl $buffer 'lobby_reminder' 3000
-    $null = Receive-UntilEvent $reminderClientControl $buffer 'lobby_reminder' 3000
     $reminderClosed = Invoke-Control @{
         action = 'close_room'
         hostToken = $reminderRoom.hostToken

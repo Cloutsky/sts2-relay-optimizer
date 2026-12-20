@@ -156,7 +156,7 @@ internal static class RelayJoinScreen
                 netId,
                 localName,
                 rejoinToken,
-                lobbyPreview: room.Started ? null : RelayLobbyTools.PrepareJoinPreview(screen));
+                lobbyPreview: room.Started ? null : RelayLobbyTools.PrepareJoinPreview(screen, netId));
             await screen.JoinGameAsync(initializer);
         }
         catch (Exception error)

@@ -533,8 +533,14 @@ try
         (string?)hostNameArguments[1] == "Active Host";
     replaceNameTestCatalog.Invoke(null, new object[] { Array.CreateInstance(relayRoomType, 0) });
     endRelayNames.Invoke(activeNames, null);
+    const ulong unknownSteamId = 76561198012345678UL;
+    MethodInfo isDisplayName = relayNameDirectoryType.GetMethod(
+        "IsDisplayName", BindingFlags.Static | BindingFlags.NonPublic)!;
+    bool identityCodesRejected = new[] { unknownSteamId.ToString(), "STEAM_0:1:1234", "[U:1:1234]" }
+        .All(value => !(bool)isDisplayName.Invoke(null, new object[] { value, unknownSteamId })!);
     bool nameDirectoryHealthy =
         namedPlayer == "Named Client" &&
+        identityCodesRejected &&
         numericNameRejected &&
         separateDirectoryNames &&
         activeHostUnchanged &&
@@ -1220,23 +1226,17 @@ try
         clientDisconnectNotifiesLocally &&
         disconnectReasonClassification &&
         runtimeReleasedAfterDisconnect;
+    const string lobbyNamespace = "MegaCrit.Sts2.Core.Multiplayer.Game.Lobby.";
     bool lobbyReminderScreensPatched =
-        patchedMethods.Any(method =>
-            method.DeclaringType?.FullName ==
-                "MegaCrit.Sts2.Core.Nodes.Screens.CharacterSelect.NCharacterSelectScreen" &&
-            method.Name == "InitializeMultiplayerAsHost") &&
-        patchedMethods.Any(method =>
-            method.DeclaringType?.FullName ==
-                "MegaCrit.Sts2.Core.Nodes.Screens.CharacterSelect.NCharacterSelectScreen" &&
-            method.Name == "InitializeMultiplayerAsClient") &&
-        patchedMethods.Any(method =>
-            method.DeclaringType?.FullName ==
-                "MegaCrit.Sts2.Core.Nodes.Screens.CharacterSelect.NMultiplayerLoadGameScreen" &&
-            method.Name == "InitializeAsHost") &&
-        patchedMethods.Any(method =>
-            method.DeclaringType?.FullName ==
-                "MegaCrit.Sts2.Core.Nodes.Screens.CharacterSelect.NMultiplayerLoadGameScreen" &&
-            method.Name == "InitializeAsClient");
+        new[] { "StartRunLobby", "LoadRunLobby" }.All(typeName =>
+            patchedMethods.Count(method => method.DeclaringType?.FullName == lobbyNamespace + typeName &&
+                method.IsConstructor) == 2 &&
+            patchedMethods.Any(method => method.DeclaringType?.FullName == lobbyNamespace + typeName &&
+                method.Name == "CleanUp")) &&
+        new[] { "NetHostGameService", "NetClientGameService" }.All(typeName =>
+            patchedMethods.Any(method =>
+                method.DeclaringType?.FullName == "MegaCrit.Sts2.Core.Multiplayer." + typeName &&
+                method.Name == "OnPacketReceived"));
 
     Console.WriteLine(
         $"PASS: mod assembly loaded against sts2 {game.GetName().Version}; " +

@@ -21,16 +21,25 @@ internal sealed class RelayNameDirectory
     public void Register(ulong netId, string? name)
     {
         string sanitized = RelayConfig.SanitizeNickname(name);
-        if (netId == 0 ||
-            string.IsNullOrWhiteSpace(sanitized) ||
-            string.Equals(
-                sanitized,
-                netId.ToString(CultureInfo.InvariantCulture),
-                StringComparison.Ordinal))
+        if (netId == 0 || !IsDisplayName(sanitized, netId))
         {
             return;
         }
         _names[netId] = sanitized;
+    }
+
+    internal static bool IsDisplayName(string? name, ulong netId)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return false;
+        }
+        name = name.Trim();
+        return !string.Equals(name, "[unknown]", StringComparison.OrdinalIgnoreCase) &&
+               !name.StartsWith("STEAM_", StringComparison.OrdinalIgnoreCase) &&
+               !name.StartsWith("[U:1:", StringComparison.OrdinalIgnoreCase) &&
+               !string.Equals(name, netId.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal) &&
+               !(name.Length >= 16 && name.All(char.IsAsciiDigit));
     }
 
     public void ApplyRoster(IEnumerable<RelayPlayerInfo> players)

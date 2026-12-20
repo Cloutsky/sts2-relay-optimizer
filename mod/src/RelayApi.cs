@@ -242,7 +242,7 @@ internal static class RelayApi
                 {
                     savedSlots.Add(new RelaySavedSlot(
                         netId,
-                        ReadString(slot, "name"),
+                        ReadDisplayName(slot, "name", netId, "default.unknown"),
                         ReadString(slot, "character"),
                         ReadBool(slot, "isHost")));
                 }
@@ -252,7 +252,7 @@ internal static class RelayApi
         return new RelayRoomInfo(
             ReadString(item, "roomId"),
             ReadString(item, "roomName"),
-            ReadString(item, "hostName"),
+            ReadDisplayName(item, "hostName", 1, "default.player"),
             ReadInt(item, "playerCount", 1),
             ReadInt(item, "maxPlayers", 4),
             ReadBool(item, "joinable"),
@@ -387,6 +387,12 @@ internal static class RelayApi
         item.ValueKind == JsonValueKind.String
             ? item.GetString() ?? string.Empty
             : string.Empty;
+
+    private static string ReadDisplayName(JsonElement item, string property, ulong netId, string fallbackKey)
+    {
+        string name = ReadString(item, property);
+        return RelayNameDirectory.IsDisplayName(name, netId) ? name : RelayText.Get(fallbackKey);
+    }
 
     public static int ReadInt(JsonElement value, string property, int fallback) =>
         value.TryGetProperty(property, out JsonElement item) &&

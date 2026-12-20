@@ -3,7 +3,6 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text.Json;
 using Godot;
-using Steamworks;
 
 namespace Sts2RelayOptimizer;
 
@@ -126,27 +125,9 @@ internal static class RelayConfig
         get
         {
             string configured = SanitizeNickname(ConfiguredNickname);
-            if (!string.IsNullOrWhiteSpace(configured))
-            {
-                return configured;
-            }
-
-            try
-            {
-                if (SteamAPI.IsSteamRunning())
-                {
-                    string steamName = SanitizeNickname(SteamFriends.GetPersonaName());
-                    if (!string.IsNullOrWhiteSpace(steamName))
-                    {
-                        return steamName;
-                    }
-                }
-            }
-            catch
-            {
-            }
-
-            return RelayText.Get("default.player");
+            return RelayNameDirectory.IsDisplayName(configured, 0)
+                ? configured
+                : ResolveDefaultNickname();
         }
     }
 
@@ -236,24 +217,8 @@ internal static class RelayConfig
         }
     }
 
-    public static string ResolveDefaultNickname()
-    {
-        try
-        {
-            if (SteamAPI.IsSteamRunning())
-            {
-                string value = SanitizeNickname(SteamFriends.GetPersonaName());
-                if (!string.IsNullOrWhiteSpace(value))
-                {
-                    return value;
-                }
-            }
-        }
-        catch
-        {
-        }
-        return RelayText.Get("default.player");
-    }
+    public static string ResolveDefaultNickname() =>
+        RelaySteamNames.LocalNickname ?? RelayText.Get("default.player");
 
     public static string SanitizeNickname(string? value)
     {
