@@ -50,17 +50,44 @@ pwsh -File tests/RelaySmoke.ps1 -Port 39231 -ServerExecutable <服务器exe> -Ch
 
 省略 `-ServerExecutable` 时，优先使用现有的 Release DLL，其次使用 `dist/` 下的 Windows 可执行文件。修改过源码时使用 `Verify.ps1` 重建。单独排障可跳过空闲保留或慢端用例，报告时注明跳过项。若预期消息迟迟未到，常规 WebSocket 操作共享默认 180 秒测试期限，可用 `-WebSocketTimeoutSeconds` 调整；特定时序断言使用各自更短的等待。
 
-### 4.3 自动化双实例重连回归
+### 4.3 自动化双实例联机回归
 
-有全局技能 `$sts2-relay-rejoin-test` 时，从其 `references/workflow.md` 进入，用 `new-dual-test-run.ps1` 隔离两套资料，按技能准备临时测试 DLL，再用启动、重启和日志断言脚本。该技能与脚本在仓库外。自动钩子仅用于隔离测试构建，测试后恢复生产 DLL，并用 `Verify.ps1 -Suite All` 检查。
+用 PowerShell 7.4 或更高版本在仓库根目录运行，并选择与改动对应的 `-Scenario`。全局技能 `$sts2-relay-rejoin-test` 使用同一入口。
 
-没有技能时，仍可按同一场景复现：
+```powershell
+pwsh -File tests/Invoke-RejoinTest.ps1 -Scenario Lobby -ShowWindows -HoldSeconds 30
+pwsh -File tests/Invoke-RejoinTest.ps1 -Scenario LobbyReady
+pwsh -File tests/Invoke-RejoinTest.ps1 -Scenario Card -Card BODY_SLAM
+pwsh -File tests/Invoke-RejoinTest.ps1 -Scenario ForcedEndTurn -Card VOID_FORM
+```
 
-1. 准备两套独立用户目录和不同的 `ClientNetId`。保留实际模组列表。连接同一本机临时中转，错开 Steam 初始化。窗口模式方便同时查看日志。
-2. 让双方进入同一个真实地图坐标的战斗。终止客机进程，使用同一客机目录重启，从私有入口恢复。
-3. 对本次重连的两份详细日志运行下方断言。对照双方牌效和后续同步。
-4. 根据改动追加恢复中再次断线、回合推进、实际购买或领取等奖励/房间交互。记录游戏版本、DLL SHA-256、步骤和日志。
-5. 关闭测试进程，移除临时钩子和测试用的 `steam_appid.txt`（如有），保留用于复核的日志片段。
+| 场景 | 验证范围 |
+| --- | --- |
+| `Lobby` | 建房并让两端停在同一个组队选角界面。用 `-ShowWindows -HoldSeconds 30` 留出窗口检查时间。 |
+| `LobbyReady` | 通过客机的原版按钮触发准备和取消准备，核对等待面板与两端玩家状态，停在选角。 |
+| `Card -Card <ID>` | 开局后通过原版网络控制台的 `card` 命令把指定牌加入手牌，验证两端看到新增卡牌，按新增的卡牌编号打出并比较实际 Checksum。 |
+| `ForcedEndTurn [-Card VOID_FORM]` | 通过相同控制台链路打出强制结束回合的牌，确认客机结束回合且两端都不能撤销。房主结束后，检查双方进入同一下一回合。 |
+| `PrivateRejoin` | 在真实战斗中断开客机并从私有入口恢复，到两端对齐坐标、回合、手牌与恢复校验为止。 |
+| `FirstCard` | 私有重连后打出一张已恢复的手牌并核对双方动作与 Checksum。可以用 `-Card <ID>` 指定已有手牌。 |
+| `EndTurn` | 私有重连后由两端按原版结束回合，核对下一回合。 |
+
+脚本构建当前工作树并启动两个无 Steam 的游戏实例。临时游戏目录使用游戏所在卷的硬链接，两端使用独立资料。默认无渲染并使用游戏内快速模式。渲染检查加 `-ShowWindows`，原速时序用例加 `-NormalSpeed`，指定安装用 `-GameRoot`，给两端追加测试模组用 `-ExtraMod <模组目录>`。
+
+终端输出一条 JSON，失败返回非零退出码。使用其中的 `logs` 找到 `result.json`、`last-state.json` 及每个进程的日志。脚本随后关闭本次启动的进程并移除临时游戏目录。独立的 Patch Probe 和 Relay Smoke 仍通过第 2 节的入口运行。
+
+#### 增加专项场景
+
+将 PowerShell 场景文件路径传给 `-Scenario`。可从 `tests/RejoinDriver/LobbyHelpers.ps1` 复用 `Open-TestLobby`，从 `Combat.ps1` 复用 `Start-TestCombat`、`Play-TestCard` 和 `Restore-TestClient`。需要独立编排时使用以下入口。
+
+| 入口 | 用法 |
+| --- | --- |
+| `Send-Game <host\|client> <command> [hashtable]` | 可用 `state`、`host`、`join @{ port = $port; rejoin = $true }`、`ready @{ value = $false }`、`vote @{ col = 3; row = 0 }`、`console @{ command = 'energy 3' }`、`play @{ card = 'VOID_FORM' }`、`endTurn`。 |
+| `Wait-Game <角色> <等待条件说明> { param($s) ... }` | 轮询真实游戏状态，成功时返回快照，出错或超时会中止。 |
+| `Restart-TestPeer <角色>` | 终止并重启指定实例，保留其测试资料。 |
+
+需要新的原版调用或状态字段时，将一个 C# 文件传给 `-DriverExtension`。在 `RelayRejoinDriver.Driver` 的 partial 类中实现 `static partial void RegisterScenarioCommands(Dictionary<string, Func<JsonElement, Task<object?>>> commands)`，向字典登记命令后即可用 `Send-Game` 调用。命令在游戏主线程执行并返回可 JSON 序列化的数据。新场景和扩展文件可以独立维护。
+
+#### 验证已有的详细日志
 
 ```powershell
 pwsh -File tests/Assert-RejoinFirstCard.ps1 -HostLog <房主日志> -ClientLog <客机日志>

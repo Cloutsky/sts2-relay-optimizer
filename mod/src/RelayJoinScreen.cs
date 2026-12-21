@@ -11,8 +11,6 @@ namespace Sts2RelayOptimizer;
 
 internal static class RelayJoinScreen
 {
-    private static int _joinInProgress;
-
     [HarmonyPatch(typeof(NJoinFriendScreen), "OnSubmenuOpened")]
     private static class OnSubmenuOpenedPatch
     {
@@ -120,17 +118,15 @@ internal static class RelayJoinScreen
         }
     }
 
-    private static void BeginJoin(NJoinFriendScreen screen, RelayRoomInfo room)
-    {
-        if (Interlocked.CompareExchange(ref _joinInProgress, 1, 0) != 0)
-        {
-            return;
-        }
-        _ = JoinAsync(screen, room);
-    }
+    private static void BeginJoin(NJoinFriendScreen screen, RelayRoomInfo room) =>
+        _ = TaskHelper.RunSafely(JoinAsync(screen, room));
 
     private static async Task JoinAsync(NJoinFriendScreen screen, RelayRoomInfo room)
     {
+        if (RelayRunningJoin.IsJoining(screen))
+        {
+            return;
+        }
         try
         {
             ulong? selectedNetId = ResolveJoinNetId(room);
@@ -162,10 +158,6 @@ internal static class RelayJoinScreen
         catch (Exception error)
         {
             RelayLog.Error($"加入中转房间失败：{error}");
-        }
-        finally
-        {
-            Interlocked.Exchange(ref _joinInProgress, 0);
         }
     }
 

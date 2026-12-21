@@ -191,10 +191,50 @@ internal static class RelayStateRestorer
         }
     }
 
+    internal static uint GetRecoveryChecksum(string context, RelayRunResumeMessage snapshot)
+    {
+        RunManager manager = RunManager.Instance;
+        if (snapshot.mapResumeMode == RelayMapResumeMode.None && snapshot.actChange == null &&
+            RelayPendingCardReward.Capture() == null && !RelayRewardRestorer.NeedsSlots(manager.DebugOnlyGetState()))
+        {
+            return manager.ChecksumTracker.GenerateChecksum(context, null).checksum;
+        }
+        RunState run = manager.DebugOnlyGetState()
+            ?? throw new InvalidOperationException("没有可校验的对局。");
+        NetFullCombatState state = NetFullCombatState.FromRun(run, null);
+        // The host may still have creatures and turn display state from the previous battle.
+        state.Creatures.Clear();
+        foreach (Player player in run.Players)
+        {
+            state.Creatures.Add(new NetFullCombatState.CreatureState
+            {
+                playerId = player.NetId,
+                currentHp = player.Creature.CurrentHp,
+                maxHp = player.Creature.MaxHp,
+                powers = new()
+            });
+        }
+        for (int i = 0; i < state.Players.Count; i++)
+        {
+            NetFullCombatState.PlayerState player = state.Players[i];
+            player.turnNumber = 0;
+            player.phase = PlayerTurnPhase.None;
+            player.energy = 0;
+            player.stars = 0;
+            state.Players[i] = player;
+        }
+        return manager.ChecksumTracker.GenerateChecksum(state);
+    }
+
+    internal static string GetRecoveryTurnControlFingerprint(RelayMapResumeMode mapMode) =>
+        mapMode != RelayMapResumeMode.None ? string.Empty
+            : RelayTurnControlSnapshot.Fingerprint(CaptureTurnControl());
+
     public static async Task WaitForExpectedTurnPhasesAsync(
         NetFullCombatState? snapshot)
     {
-        if (snapshot?.Players is not { Count: > 0 } players)
+        if (RunManager.Instance.DebugOnlyGetState()?.CurrentRoom is not CombatRoom { IsPreFinished: false } ||
+            snapshot?.Players is not { Count: > 0 } players)
         {
             return;
         }
@@ -206,12 +246,6 @@ internal static class RelayStateRestorer
         while (DateTime.UtcNow < deadline)
         {
             CombatState? combat = CombatManager.Instance.DebugOnlyGetState();
-            if (RunManager.Instance.DebugOnlyGetState()?.CurrentRoom
-                    is CombatRoom { IsPreFinished: true } &&
-                combat != null)
-            {
-                return;
-            }
             if (combat != null &&
                 CombatManager.Instance.IsInProgress &&
                 !CombatManager.Instance.IsStarting &&
@@ -739,7 +773,7 @@ internal static class RelayStateRestorer
             localPlayer.PlayerCombatState?.Phase == PlayerTurnPhase.Play)
         {
             CombatManager.Instance.Unpause();
-            RelayRejoinPause.ResumeRestoredPlayPhase();
+            RelayRejoinPause.ResumeRestoredActions();
         }
     }
 
@@ -866,12 +900,12 @@ internal static class RelayStateRestorer
         return players.Contains(player);
     }
 
-    public static RelayRoomResumeState CaptureRoomState()
+    public static RelayRoomResumeState CaptureRoomState(bool completedRoomMap = false)
     {
         RunState? runState = RunManager.Instance.DebugOnlyGetState();
         RelayRoomResumeState result = new()
         {
-            roomType = runState?.CurrentRoom?.RoomType ?? RoomType.Map,
+            roomType = completedRoomMap ? RoomType.Map : runState?.CurrentRoom?.RoomType ?? RoomType.Map,
             eventPlayers = new(),
             restPlayers = new(),
             shopPlayers = new(),
@@ -880,7 +914,7 @@ internal static class RelayStateRestorer
         };
         try
         {
-            switch (runState?.CurrentRoom)
+            switch (completedRoomMap ? null : runState?.CurrentRoom)
             {
                 case EventRoom:
                     CaptureEventRoom(ref result);
@@ -895,6 +929,29 @@ internal static class RelayStateRestorer
                     CaptureTreasureRoom(ref result);
                     break;
             }
+            result.fingerprint = RoomStateFingerprint(result);
+            if (!completedRoomMap && RelayPendingCardReward.Capture() is { } pendingChoice)
+            {
+                result.fingerprint += "|" + RelayPendingCardReward.Encode(pendingChoice);
+            }
+            if (!completedRoomMap && RelayRewardRestorer.NeedsSlots(runState))
+            {
+                var slots = RelayRewardRestorer.CaptureSlots(runState!);
+                result.fingerprint = slots == null ? string.Empty : result.fingerprint + "|" + RelayRewardRestorer.EncodeSlots(slots);
+            }
+            if (!completedRoomMap && RelayPendingDeckChoice.Capture() is { } deckChoice)
+            {
+                result.fingerprint += "|" + RelayPendingDeckChoice.Encode(deckChoice);
+            }
+            if (!completedRoomMap && runState?.CurrentRoom is CombatRoom { ParentEventId: not null } eventBattle)
+            {
+                result.fingerprint += "|" + RelayEventCombatResync.CaptureFingerprint(runState, eventBattle);
+            }
+            if (!completedRoomMap && runState?.CurrentRoom is EventRoom eventRoom && !result.eventInitialPage &&
+                RelayEventPageResync.TryCapture(runState, eventRoom, out var eventPage))
+            {
+                result.fingerprint += "|" + RelayEventPageResync.Fingerprint(eventPage!);
+            }
         }
         catch (Exception error)
         {
@@ -902,7 +959,6 @@ internal static class RelayStateRestorer
             result.fingerprint = string.Empty;
             return result;
         }
-        result.fingerprint = RoomStateFingerprint(result);
         return result;
     }
 
@@ -913,12 +969,10 @@ internal static class RelayStateRestorer
         {
             return "recovery.room_unstable";
         }
-        if (state.roomType == RoomType.Shop &&
-            state.shopPlayers.Any(player => player.isBlitz))
-        {
-            return "recovery.blitz_shop";
-        }
-        if (state.roomType == RoomType.Event && !state.eventInitialPage)
+        if (state.roomType == RoomType.Event && (!state.eventInitialPage ||
+            RelayEventCombatResync.PendingOptions(RunManager.Instance.EventSynchronizer).Any(task => !task.IsCompletedSuccessfully)) &&
+            (RunManager.Instance.DebugOnlyGetState() is not { CurrentRoom: EventRoom eventRoom } run ||
+             !RelayEventPageResync.TryCapture(run, eventRoom, out _)))
         {
             return "recovery.event_advanced";
         }
@@ -955,6 +1009,7 @@ internal static class RelayStateRestorer
             RoomType.RestSite when state != null => new RestSiteRoom(),
             RoomType.Treasure when state != null && runState != null =>
                 new TreasureRoom(runState.CurrentActIndex),
+            RoomType.Map when state != null => new MapRoom(),
             _ => null
         };
         return room != null;
@@ -963,31 +1018,38 @@ internal static class RelayStateRestorer
     public static bool IsAwaitingRoom(RoomType roomType) =>
         GetPendingRoom(roomType) != null;
 
-    public static bool TryRestoreShopInventory(
-        MerchantSynchronizer synchronizer)
+    internal static bool IsRestoringBlitzShop() => GetPendingRoom(RoomType.Shop) is { } state &&
+        state.shopPlayers is { Count: > 0 } && state.shopPlayers.All(player => player.isBlitz);
+
+    internal static bool IsRestoringSettledTreasure() => GetPendingRoom(RoomType.Treasure) is { } state &&
+        RelaySettledTreasureResync.IsSettledSnapshot(state);
+
+    internal static List<MerchantInventory>? BuildRestoredShopInventories()
     {
         if (GetPendingRoom(RoomType.Shop) is not { } state)
         {
-            return false;
+            return null;
         }
-        IList inventories = new List<MerchantInventory>();
-        foreach (RelayShopPlayerResumeState playerState in
-                 state.shopPlayers)
+        RunState run = RunManager.Instance.DebugOnlyGetState()
+            ?? throw new InvalidDataException("恢复商店时没有对局。");
+        var byId = state.shopPlayers.ToDictionary(player => player.playerId);
+        if (byId.Count != run.Players.Count)
         {
-            Player? player = RunManager.Instance.DebugOnlyGetState()
-                ?.GetPlayer(playerState.playerId);
-            if (player == null)
-            {
-                throw new InvalidDataException(
-                    $"商店恢复找不到玩家 {playerState.playerId}。");
-            }
-            inventories.Add(BuildMerchantInventory(player, playerState));
+            throw new InvalidDataException("商店库存快照的玩家数不一致。");
         }
-        AccessTools.Field(
-                typeof(MerchantSynchronizer),
-                "_inventories")?.SetValue(synchronizer, inventories);
-        RelayLog.Info($"恢复商店库存：{inventories.Count} 名玩家。");
-        return true;
+        List<MerchantInventory> inventories = new(run.Players.Count);
+        foreach (Player player in run.Players)
+        {
+            if (!byId.TryGetValue(player.NetId, out RelayShopPlayerResumeState playerState) ||
+                playerState.isBlitz != (run.GameMode == GameMode.Blitz))
+            {
+                throw new InvalidDataException($"商店库存快照与玩家 {player.NetId} 的房间不一致。");
+            }
+            inventories.Add(playerState.isBlitz
+                ? RelayBlitzShopResync.BuildInventory(player, playerState)
+                : BuildMerchantInventory(player, playerState));
+        }
+        return inventories;
     }
 
     public static void RestoreRestSiteState(
@@ -1053,6 +1115,10 @@ internal static class RelayStateRestorer
         {
             return false;
         }
+        if (RelaySettledTreasureResync.IsSettledSnapshot(state))
+        {
+            return true;
+        }
         List<RelicModel> relics = state.treasureRelics
             .Select(id => ModelDb.GetById<RelicModel>(id).ToMutable())
             .ToList();
@@ -1109,8 +1175,11 @@ internal static class RelayStateRestorer
 
         switch (state.roomType)
         {
-            case RoomType.Event:
+            case RoomType.Event when state.eventInitialPage:
                 await RestoreEventStateAsync(state);
+                break;
+            case RoomType.Treasure when RelaySettledTreasureResync.IsSettledSnapshot(state):
+                RelaySettledTreasureResync.RestorePresentation();
                 break;
             case RoomType.Treasure when state.treasureCollectionOpen:
                 await RestoreOpenTreasureAsync();
@@ -1164,8 +1233,12 @@ internal static class RelayStateRestorer
                         ? entry.card.Id.ToString()
                         : entry.hasModel
                             ? entry.modelId.ToString()
-                            : string.Empty)
-                    .Append(';');
+                            : string.Empty);
+                if (entry.category == RelayBlitzShopResync.EntryCategory)
+                {
+                    value.Append('/').Append((int)entry.blitzType).Append('/').Append(entry.blitzAmount);
+                }
+                value.Append(';');
             }
             value.Append(']');
         }
@@ -1180,21 +1253,32 @@ internal static class RelayStateRestorer
             .Append('|').Append(state.treasureRounds)
             .Append('|').Append(state.treasureCurrentRound)
             .Append('|').Append(state.treasureCollectionOpen);
+        if (RelaySettledTreasureResync.IsSettledSnapshot(state))
+        {
+            value.Append("|settled");
+        }
         byte[] hash = System.Security.Cryptography.SHA256.HashData(
             Encoding.UTF8.GetBytes(value.ToString()));
         return Convert.ToHexString(hash);
     }
 
-    public static string CaptureRestoredRoomFingerprint(RelayRoomResumeState expected)
+    public static string CaptureRestoredRoomFingerprint(RelayRunResumeMessage message)
     {
         RelayRoomResumeState actual = CaptureRoomState();
+        RelayRoomResumeState expected = message.room;
         if (expected.roomType == RoomType.Shop &&
             !SerializeShopInventory(actual).AsSpan().SequenceEqual(
                 SerializeShopInventory(expected)))
         {
             throw new InvalidDataException("商店库存恢复校验失败。");
         }
-        return actual.fingerprint;
+        string fingerprint = message.mapResumeMode == RelayMapResumeMode.None ? actual.fingerprint
+            : RelayMapVoteResync.CaptureSelectionFingerprint(actual.fingerprint);
+        if (message.actChange != null && RunManager.Instance.DebugOnlyGetState() is { } run)
+        {
+            fingerprint = RelayActChangeResync.IncludeFingerprint(fingerprint, RelayActChangeResync.Capture(run));
+        }
+        return fingerprint;
     }
 
     private static byte[] SerializeShopInventory(RelayRoomResumeState room)
@@ -1270,15 +1354,10 @@ internal static class RelayStateRestorer
         for (int i = 0; i < events.Count && i < runState.Players.Count; i++)
         {
             EventModel eventModel = (EventModel)events[i]!;
-            List<string> optionKeys = eventModel.CurrentOptions
-                .Select(option => option.TextKey)
-                .ToList();
+            List<string> optionKeys = RelayEventPageResync.GetOptionKeys(eventModel).ToList();
             string descriptionKey =
                 eventModel.Description?.LocEntryKey ?? string.Empty;
-            bool initial = !eventModel.IsFinished &&
-                optionKeys.All(key =>
-                    key.Contains("pages.INITIAL.options.",
-                        StringComparison.Ordinal));
+            bool initial = RelayEventPageResync.IsInitial(eventModel);
             RelayLog.Info(
                 $"事件恢复检查：玩家 {runState.Players[i].NetId}，完成={eventModel.IsFinished}，选项=[{string.Join(",", optionKeys)}]。");
             result.eventInitialPage &= initial;
@@ -1293,10 +1372,12 @@ internal static class RelayStateRestorer
                 voteReceived = vote != null
             });
         }
+        result.eventInitialPage &= !RelayPendingEventChoice.HasSnapshot() && RelayEventRewardOffer.Capture() == null &&
+            RelayCrystalSphereRecovery.Capture() == null;
         if (!result.eventInitialPage)
         {
             RelayLog.Warn(
-                "事件恢复安全门：至少一名玩家已离开 INITIAL 页面。");
+                "事件恢复检查：至少一名玩家已离开 INITIAL 页面。");
         }
     }
 
@@ -1342,12 +1423,18 @@ internal static class RelayStateRestorer
     {
         MerchantSynchronizer synchronizer =
             RunManager.Instance.MerchantSynchronizer;
+        RunState run = RunManager.Instance.DebugOnlyGetState()
+            ?? throw new InvalidDataException("采集商店库存时没有对局。");
         if (AccessTools.Field(
                 typeof(MerchantSynchronizer),
-                "_inventories")?.GetValue(synchronizer) is not IList inventories)
+                "_inventories")?.GetValue(synchronizer) is not List<MerchantInventory> inventories ||
+            inventories.Count != run.Players.Count ||
+            inventories.Any(inventory => inventory.IsBlitzShop != (run.GameMode == GameMode.Blitz)))
         {
             throw new InvalidDataException("无法读取商店同步器状态。");
         }
+        bool basePrices = RelayPendingDeckChoice.Capture() is
+            { Operation: RelayPendingDeckChoice.Kind.Remove or RelayPendingDeckChoice.Kind.BuyRelic };
         foreach (MerchantInventory inventory in inventories)
         {
             RelayShopPlayerResumeState playerState = new()
@@ -1355,18 +1442,23 @@ internal static class RelayStateRestorer
                 playerId = inventory.Player.NetId,
                 isBlitz = inventory.IsBlitzShop,
                 blitzChoicesRemaining = inventory.BlitzChoicesRemaining,
-                entries = new()
+                entries = inventory.IsBlitzShop ? RelayBlitzShopResync.CaptureEntries(inventory) : new()
             };
+            if (playerState.isBlitz)
+            {
+                result.shopPlayers.Add(playerState);
+                continue;
+            }
             AddShopEntries(
                 playerState,
                 inventory.CharacterCardEntries,
-                0);
+                0, basePrices);
             AddShopEntries(
                 playerState,
                 inventory.ColorlessCardEntries,
-                1);
-            AddShopEntries(playerState, inventory.RelicEntries, 2);
-            AddShopEntries(playerState, inventory.PotionEntries, 3);
+                1, basePrices);
+            AddShopEntries(playerState, inventory.RelicEntries, 2, basePrices);
+            AddShopEntries(playerState, inventory.PotionEntries, 3, basePrices);
             if (inventory.CardRemovalEntry is { } removal)
             {
                 playerState.entries.Add(new RelayShopEntryResumeState
@@ -1375,7 +1467,7 @@ internal static class RelayStateRestorer
                     index = 0,
                     stocked = removal.IsStocked,
                     used = removal.Used,
-                    cost = removal.Cost
+                    cost = CaptureMerchantPrice(removal, basePrices)
                 });
             }
             result.shopPlayers.Add(playerState);
@@ -1385,7 +1477,8 @@ internal static class RelayStateRestorer
     private static void AddShopEntries<T>(
         RelayShopPlayerResumeState playerState,
         IReadOnlyList<T> entries,
-        int category)
+        int category,
+        bool basePrices)
         where T : MerchantEntry
     {
         for (int i = 0; i < entries.Count; i++)
@@ -1396,7 +1489,7 @@ internal static class RelayStateRestorer
                 category = category,
                 index = i,
                 stocked = entry.IsStocked,
-                cost = entry.Cost
+                cost = CaptureMerchantPrice(entry, basePrices)
             };
             switch (entry)
             {
@@ -1418,13 +1511,22 @@ internal static class RelayStateRestorer
         }
     }
 
+    private static int CaptureMerchantPrice(MerchantEntry entry, bool basePrice) =>
+        basePrice ? (int)AccessTools.Field(typeof(MerchantEntry), "_cost").GetValue(entry)! : entry.Cost;
+
     private static void CaptureTreasureRoom(ref RelayRoomResumeState result)
     {
         TreasureRoomRelicSynchronizer synchronizer =
             RunManager.Instance.TreasureRoomRelicSynchronizer;
         if (synchronizer.CurrentRelics == null)
         {
-            throw new InvalidDataException("宝箱遗物选择已经结束。");
+            if (RunManager.Instance.DebugOnlyGetState() is not { CurrentRoom: TreasureRoom room } run ||
+                !RelaySettledTreasureResync.CanCapture(room, run))
+            {
+                throw new InvalidDataException("宝箱奖励或结算界面尚未就绪。");
+            }
+            result.treasureProceedState = RelaySettledTreasureResync.ProceedStateValue;
+            return;
         }
         result.treasureRelics = synchronizer.CurrentRelics
             .Select(relic => relic.Id)
@@ -1587,24 +1689,18 @@ internal static class RelayStateRestorer
             ?.Invoke(entry, Array.Empty<object>());
     }
 
-    private static void WireMerchantInventory(MerchantInventory inventory)
+    internal static void WireMerchantInventory(MerchantInventory inventory)
     {
         MethodInfo update = AccessTools.Method(
             typeof(MerchantInventory),
             "UpdateEntries") ??
             throw new InvalidDataException("无法定位商店库存刷新方法。");
-        Delegate handler = Delegate.CreateDelegate(
-            typeof(Action<PurchaseStatus, MerchantEntry>),
-            inventory,
-            update);
-        MethodInfo add = AccessTools.Method(
-            typeof(MerchantEntry),
-            "add_PurchaseCompleted") ??
-            throw new InvalidDataException("无法定位商店购买完成事件。");
+        var handler = update.CreateDelegate<Action<PurchaseStatus, MerchantEntry>>(inventory);
+        uint slot = 0;
         foreach (MerchantEntry entry in inventory.AllEntries)
         {
-            entry.Id = (uint)inventory.AllEntries.IndexOf(entry);
-            add.Invoke(entry, new object[] { handler });
+            entry.Id = slot++;
+            entry.PurchaseCompleted += handler;
         }
     }
 
@@ -1774,8 +1870,14 @@ internal static class RelayRoomStateRestorerPatches
         nameof(MerchantSynchronizer.OnMerchantEntered))]
     private static class RestoreMerchantInventoryPatch
     {
-        private static bool Prefix(MerchantSynchronizer __instance) =>
-            !RelayStateRestorer.TryRestoreShopInventory(__instance);
+        private static void Prefix(ref List<MerchantInventory>? inventories)
+        {
+            if (RelayStateRestorer.BuildRestoredShopInventories() is { } restored)
+            {
+                inventories = restored;
+                RelayLog.Info($"恢复商店库存：{restored.Count} 名玩家。");
+            }
+        }
     }
 
     [HarmonyPatch(
@@ -1803,9 +1905,9 @@ internal static class RelayRoomStateRestorerPatches
         nameof(TreasureRoom.DoNormalRewards))]
     private static class SuppressTreasureGoldPatch
     {
-        private static bool Prefix(ref Task<int> __result)
+        private static bool Prefix(TreasureRoom __instance, ref Task<int> __result)
         {
-            if (!RelayStateRestorer.IsAwaitingRoom(RoomType.Treasure))
+            if (!RelayStateRestorer.IsAwaitingRoom(RoomType.Treasure) && !RelaySettledTreasureResync.IsRestored(__instance))
             {
                 return true;
             }
@@ -1819,9 +1921,9 @@ internal static class RelayRoomStateRestorerPatches
         nameof(TreasureRoom.DoExtraRewardsIfNeeded))]
     private static class SuppressTreasureExtraRewardsPatch
     {
-        private static bool Prefix(ref Task __result)
+        private static bool Prefix(TreasureRoom __instance, ref Task __result)
         {
-            if (!RelayStateRestorer.IsAwaitingRoom(RoomType.Treasure))
+            if (!RelayStateRestorer.IsAwaitingRoom(RoomType.Treasure) && !RelaySettledTreasureResync.IsRestored(__instance))
             {
                 return true;
             }

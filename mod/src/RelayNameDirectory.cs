@@ -1,5 +1,9 @@
 using System.Collections.Concurrent;
 using System.Globalization;
+using MegaCrit.Sts2.Core.Multiplayer;
+using MegaCrit.Sts2.Core.Multiplayer.Game;
+using MegaCrit.Sts2.Core.Platform;
+using MegaCrit.Sts2.Core.Runs;
 
 namespace Sts2RelayOptimizer;
 
@@ -16,7 +20,9 @@ internal sealed class RelayNameDirectory
         return directory;
     }
 
-    public void EndSession() => Interlocked.CompareExchange(ref _active, null, this);
+    public bool EndSession() => ReferenceEquals(Interlocked.CompareExchange(ref _active, null, this), this);
+
+    internal bool IsCurrent => ReferenceEquals(Volatile.Read(ref _active), this);
 
     public void Register(ulong netId, string? name)
     {
@@ -55,6 +61,39 @@ internal sealed class RelayNameDirectory
         name = string.Empty;
         return Volatile.Read(ref _active) is { } directory &&
             directory._names.TryGetValue(netId, out name!);
+    }
+
+    internal static string GetRunPlayerName(PlatformType platform, ulong netId)
+    {
+        INetGameService? service = RunManager.Instance.NetService;
+        RelayNameDirectory? directory;
+        switch (service)
+        {
+            case NetClientGameService { NetClient: WebSocketNetClient client }:
+                directory = client.Runtime.Names;
+                break;
+            case NetHostGameService { NetHost: WebSocketNetHost } host:
+                directory = RelayHostRuntime.Active is { } runtime && ReferenceEquals(runtime.NetService, host)
+                    ? runtime.Names : null;
+                break;
+            default:
+                return PlatformUtil.GetPlayerNameRaw(platform, netId);
+        }
+
+        if (directory?._names.TryGetValue(netId, out string? name) == true ||
+            RelayLobbyChannel.TryGetName(service, netId, out name))
+        {
+            return name;
+        }
+        return RelaySteamNames.TryGet(netId) ?? GetUnknownPlayerName(netId);
+    }
+
+    internal static string GetUnknownPlayerName(ulong netId)
+    {
+        RelaySteamNames.RequestInformation(netId);
+        int position = RunManager.Instance.DebugOnlyGetState() is { } run
+            ? RelaySettlementOrder.GetSettlementPosition(run.Players, netId) : 0;
+        return position > 0 ? RelayText.Get("default.player_number", position) : RelayText.Get("default.player");
     }
 }
 

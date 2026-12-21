@@ -8,20 +8,21 @@ using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Nodes.CommonUi;
 using MegaCrit.Sts2.Core.Nodes.GodotExtensions;
 using MegaCrit.Sts2.Core.Nodes.Screens.MainMenu;
+using MegaCrit.Sts2.Core.Platform;
 using MegaCrit.Sts2.Core.Saves;
 
 namespace Sts2RelayOptimizer;
 
 internal static class RelayMultiplayerHistoryMenu
 {
-    private sealed class MenuCards
+    private sealed class MenuState
     {
         public required NSubmenuButton NewRun { get; init; }
-        public required NSubmenuButton History { get; init; }
+        public required NJoinFriendButton History { get; init; }
         public bool Busy { get; set; }
     }
 
-    private static readonly ConditionalWeakTable<NMultiplayerSubmenu, MenuCards> Cards = new();
+    private static readonly ConditionalWeakTable<NMultiplayerSubmenu, MenuState> Menus = new();
 
     [HarmonyPatch(typeof(NMultiplayerSubmenu), nameof(NMultiplayerSubmenu._Ready))]
     private static class MenuReadyPatch
@@ -30,19 +31,20 @@ internal static class RelayMultiplayerHistoryMenu
         {
             NSubmenuButton abandon = __instance.GetNode<NSubmenuButton>("ButtonContainer/AbandonButton");
             NSubmenuButton host = __instance.GetNode<NSubmenuButton>("ButtonContainer/HostButton");
-            NSubmenuButton load = __instance.GetNode<NSubmenuButton>("ButtonContainer/LoadButton");
-            NSubmenuButton newRun = AddCard(host, "RelayNewMultiplayerRun", "HOST", "host");
-            NSubmenuButton history = AddCard(load, "RelayMultiplayerHistory", "MP_LOAD", "load");
+            NSubmenuButton newRun = RelayReturnMenu.CloneCard(host, "RelayNewMultiplayerRun");
             Node parent = abandon.GetParent();
+            parent.AddChild(newRun);
+            newRun.SetLocalization("HOST");
+            newRun.SetIcon("host");
             parent.MoveChild(newRun, abandon.GetIndex() + 1);
-            parent.MoveChild(history, newRun.GetIndex() + 1);
-            MenuCards cards = new() { NewRun = newRun, History = history };
-            Cards.Add(__instance, cards);
+            NJoinFriendButton history = AddHistoryButton(__instance);
+            MenuState state = new() { NewRun = newRun, History = history };
+            Menus.Add(__instance, state);
             newRun.Connect(NClickableControl.SignalName.Released, Callable.From<NButton>(button =>
                 AccessTools.Method(typeof(NMultiplayerSubmenu), "OnHostPressed")
                     .Invoke(__instance, [button])));
             history.Connect(NClickableControl.SignalName.Released, Callable.From<NButton>(_ =>
-                ShowHistory(__instance, cards)));
+                ShowHistory(__instance, state)));
             Refresh(__instance);
         }
     }
@@ -77,39 +79,49 @@ internal static class RelayMultiplayerHistoryMenu
         }
     }
 
-    private static NSubmenuButton AddCard(NSubmenuButton source, string name, string localization, string icon)
+    private static NJoinFriendButton AddHistoryButton(NMultiplayerSubmenu screen)
     {
-        NSubmenuButton button = RelayReturnMenu.CloneCard(source, name);
-        source.GetParent().AddChild(button);
-        button.SetLocalization(localization);
-        button.SetIcon(icon);
+        NJoinFriendButton button = NJoinFriendButton.Create(PlatformUtil.GetLocalPlayerId(PlatformUtil.PrimaryPlatform));
+        button.Name = "RelayMultiplayerHistory";
+        button.Size = button.GetCombinedMinimumSize();
+
+        // Scale the parent to fit between Relay Settings and the modded-game footer.
+        // The native button animates its own scale on hover and press.
+        const float scale = 0.48f;
+        Control corner = new() { MouseFilter = Control.MouseFilterEnum.Ignore, Scale = Vector2.One * scale };
+        screen.AddChild(corner);
+        screen.MoveChild(corner, screen.GetNode<Control>("%LoadingOverlay").GetIndex());
+        corner.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.BottomRight);
+        corner.OffsetLeft = -32 - button.Size.X * scale;
+        corner.OffsetTop = -38 - button.Size.Y * scale;
+        corner.AddChild(button);
+
+        NSubmenuButton join = screen.GetNode<NSubmenuButton>("ButtonContainer/JoinButton");
+        join.FocusNeighborBottom = join.GetPathTo(button);
         return button;
     }
 
     private static void Refresh(NMultiplayerSubmenu screen)
     {
-        if (!Cards.TryGetValue(screen, out MenuCards? cards))
+        if (!Menus.TryGetValue(screen, out MenuState? state))
         {
             return;
         }
-        bool hasCurrent = SaveManager.Instance.HasMultiplayerRunSave;
-        cards.NewRun.Visible = hasCurrent;
-        cards.History.Visible = true;
-        SetLabel(cards.NewRun, "history.new", "history.new.help");
-        SetLabel(cards.History, "history.title", "history.help");
-    }
-
-    private static void SetLabel(NSubmenuButton button, string title, string detail)
-    {
-        MegaLabel caption = button.GetNode<MegaLabel>("%Title");
-        caption.SetTextAutoSize(RelayText.Get(title));
+        state.NewRun.Visible = SaveManager.Instance.HasMultiplayerRunSave;
+        MegaLabel caption = state.NewRun.GetNode<MegaLabel>("%Title");
+        caption.SetTextAutoSize(RelayText.Get("history.new"));
         RelayText.ApplyFont(caption);
-        button.GetNode<MegaRichTextLabel>("%Description").Text = RelayText.Get(detail);
+        state.NewRun.GetNode<MegaRichTextLabel>("%Description").Text = RelayText.Get("history.new.help");
+
+        MegaRichTextLabel historyLabel = state.History.GetNode<MegaRichTextLabel>("%Text");
+        historyLabel.Text = $"[center]{RelayText.Get("history.title")}[/center]";
+        RelayText.ApplyFont(historyLabel, themeFontName: "normal_font");
+        state.History.TooltipText = RelayText.Get("history.help");
     }
 
-    private static void ShowHistory(NMultiplayerSubmenu screen, MenuCards cards)
+    private static void ShowHistory(NMultiplayerSubmenu screen, MenuState state)
     {
-        if (cards.Busy)
+        if (state.Busy)
         {
             return;
         }
@@ -124,7 +136,7 @@ internal static class RelayMultiplayerHistoryMenu
                 }
                 foreach (RelayMultiplayerArchive.Entry entry in entries)
                 {
-                    AddRow(rows, screen, cards, entry);
+                    AddRow(rows, screen, state, entry);
                 }
             }
             catch (Exception error)
@@ -135,7 +147,7 @@ internal static class RelayMultiplayerHistoryMenu
         }, () => { }, "history.title");
     }
 
-    private static void AddRow(VBoxContainer rows, NMultiplayerSubmenu screen, MenuCards cards,
+    private static void AddRow(VBoxContainer rows, NMultiplayerSubmenu screen, MenuState state,
         RelayMultiplayerArchive.Entry entry)
     {
         SerializableRun run = entry.Run;
@@ -179,19 +191,19 @@ internal static class RelayMultiplayerHistoryMenu
         RelayText.ApplyFont(delete);
         actions.AddChild(load);
         actions.AddChild(delete);
-        load.Pressed += () => _ = TaskHelper.RunSafely(ActAsync(screen, cards, entry, delete: false));
-        delete.Pressed += () => _ = TaskHelper.RunSafely(ActAsync(screen, cards, entry, delete: true));
+        load.Pressed += () => _ = TaskHelper.RunSafely(ActAsync(screen, state, entry, delete: false));
+        delete.Pressed += () => _ = TaskHelper.RunSafely(ActAsync(screen, state, entry, delete: true));
         rows.AddChild(new HSeparator());
     }
 
-    private static async Task ActAsync(NMultiplayerSubmenu screen, MenuCards cards,
+    private static async Task ActAsync(NMultiplayerSubmenu screen, MenuState state,
         RelayMultiplayerArchive.Entry entry, bool delete)
     {
-        if (cards.Busy)
+        if (state.Busy)
         {
             return;
         }
-        cards.Busy = true;
+        state.Busy = true;
         try
         {
             if (RelayMultiplayerArchive.LoadForHosting(entry, allowPendingAbandon: delete) is not { } run)
@@ -231,7 +243,7 @@ internal static class RelayMultiplayerHistoryMenu
         }
         finally
         {
-            cards.Busy = false;
+            state.Busy = false;
         }
     }
 

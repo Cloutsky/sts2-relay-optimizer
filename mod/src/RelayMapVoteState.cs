@@ -1,14 +1,20 @@
 using System.Reflection;
+using Godot;
 using HarmonyLib;
+using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
+using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.Screens.Map;
+using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
 
 namespace Sts2RelayOptimizer;
 
 internal static class RelayMapVoteResync
 {
+    internal const string ResumeCapability = "sts2_relay_optimizer_map_resume-1";
+
     private static readonly FieldInfo? VotesField =
         AccessTools.Field(typeof(MapSelectionSynchronizer), "_votes");
 
@@ -33,6 +39,66 @@ internal static class RelayMapVoteResync
 
     private static readonly MethodInfo? UpdateDrawingButtonsMethod =
         AccessTools.Method(typeof(NMapScreen), "UpdateDrawingButtonStates");
+
+    internal static RelayMapResumeMode GetResumeMode(RunState state)
+    {
+        if (NMapScreen.Instance is not { IsOpen: true, IsTravelEnabled: true, IsTraveling: false } screen ||
+            !GodotObject.IsInstanceValid(screen) || !screen.IsVisibleInTree() ||
+            state.CurrentMapPoint is { Children.Count: 0 } ||
+            CombatManager.Instance.IsInProgress || RunManager.Instance.IsChangingRooms)
+        {
+            return RelayMapResumeMode.None;
+        }
+
+        if (state.CurrentRoom is TreasureRoom treasure && state.CurrentMapCoord.HasValue &&
+            RelaySettledTreasureResync.CanCapture(treasure, state))
+        {
+            return RelayMapResumeMode.CompletedRoom;
+        }
+
+        bool roomCompleted = false;
+        if (state.CurrentRoom is EventRoom)
+        {
+            var events = RunManager.Instance.EventSynchronizer.Events.ToArray();
+            roomCompleted = events.Length == state.Players.Count && events.All(model => model.IsFinished);
+        }
+        if (roomCompleted && state.CurrentMapCoord.HasValue)
+        {
+            var rewards = RelayRewardRestorer.CaptureActiveRewards();
+            if (rewards.Count == state.Players.Count && rewards.All(player => player.activeSets.Count == 0))
+            {
+                return RelayMapResumeMode.CompletedRoom;
+            }
+        }
+        return RelayMapResumeMode.Selection;
+    }
+
+    internal static void RestoreSelection(RelayMapResumeMode mode)
+    {
+        if (mode == RelayMapResumeMode.None)
+        {
+            return;
+        }
+        NMapScreen screen = NMapScreen.Instance
+            ?? throw new InvalidDataException("找不到需要恢复的地图界面。");
+        screen.SetTravelEnabled(enabled: true);
+        screen.Open();
+        if (mode == RelayMapResumeMode.CompletedRoom)
+        {
+            // This MapRoom can be closed because the restored floor is above zero.
+            NRun.Instance?.GlobalUi.TopBar.Map.Enable();
+        }
+    }
+
+    internal static string CaptureSelectionFingerprint(string roomFingerprint)
+    {
+        Capture(out int generation, out MapLocation source, out List<RelayMapVoteState> votes);
+        NMapScreen? screen = NMapScreen.Instance;
+        string selections = string.Join(";", votes.Select(vote => vote.hasVote
+            ? FormattableString.Invariant($"{vote.mapGenerationCount}:{vote.col}:{vote.row}") : "-"));
+        return FormattableString.Invariant(
+            $"{roomFingerprint}|{screen?.IsOpen}|{screen?.IsTravelEnabled}|{generation}|{source.actIndex}:{source.coord?.col}:{source.coord?.row}|{selections}");
+    }
 
     public static void Capture(
         out int generationCount,
@@ -66,6 +132,12 @@ internal static class RelayMapVoteResync
 
     public static void Restore(RelayRunResumeMessage message)
     {
+        if (message.mapResumeMode != RelayMapResumeMode.None &&
+            (RunManager.Instance.DebugOnlyGetState() is not { } run ||
+             message.mapVotes?.Count != run.Players.Count || !message.mapVoteSource.Equals(run.MapLocation)))
+        {
+            throw new InvalidDataException("地图投票与恢复后的楼层或玩家席位不一致。");
+        }
         if (message.mapVotes == null || message.mapVotes.Count == 0)
         {
             return;
@@ -116,12 +188,6 @@ internal static class RelayMapVoteResync
                 mode = (int)drawings.GetDrawingMode(playerId)
             });
         }
-    }
-
-    public static bool HasActiveDrawing(IEnumerable<ulong> playerIds)
-    {
-        NMapDrawings? drawings = NMapScreen.Instance?.Drawings;
-        return drawings != null && playerIds.Any(drawings.IsDrawing);
     }
 
     public static void RestoreDrawingModes(

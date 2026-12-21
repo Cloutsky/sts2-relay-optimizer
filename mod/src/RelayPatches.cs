@@ -10,7 +10,6 @@ using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.Screens.MainMenu;
 using MegaCrit.Sts2.Core.Platform;
 using MegaCrit.Sts2.Core.Platform.Steam;
-using MegaCrit.Sts2.Core.Runs;
 
 namespace Sts2RelayOptimizer;
 
@@ -27,6 +26,90 @@ internal static class RelayPatches
             if (!__result.otherMods.Contains(RelayLobbyChannel.Capability, StringComparer.Ordinal))
             {
                 __result.otherMods.Add(RelayLobbyChannel.Capability);
+            }
+            if (!__result.otherMods.Contains(RelayMapVoteResync.ResumeCapability, StringComparer.Ordinal))
+            {
+                __result.otherMods.Add(RelayMapVoteResync.ResumeCapability);
+            }
+            if (!__result.otherMods.Contains(RelayActChangeResync.ResumeCapability, StringComparer.Ordinal))
+            {
+                __result.otherMods.Add(RelayActChangeResync.ResumeCapability);
+            }
+            if (!__result.otherMods.Contains(RelayEventCombatResync.Capability, StringComparer.Ordinal))
+            {
+                __result.otherMods.Add(RelayEventCombatResync.Capability);
+            }
+            if (!__result.otherMods.Contains(RelayEventPageResync.Capability, StringComparer.Ordinal))
+            {
+                __result.otherMods.Add(RelayEventPageResync.Capability);
+            }
+            if (!__result.otherMods.Contains(RelayPendingEventChoice.Capability, StringComparer.Ordinal))
+            {
+                __result.otherMods.Add(RelayPendingEventChoice.Capability);
+            }
+            if (!__result.otherMods.Contains(RelayPendingEventChoice.RelicCapability, StringComparer.Ordinal))
+            {
+                __result.otherMods.Add(RelayPendingEventChoice.RelicCapability);
+            }
+            if (!__result.otherMods.Contains(RelayEventRewardOffer.Capability, StringComparer.Ordinal))
+            {
+                __result.otherMods.Add(RelayEventRewardOffer.Capability);
+            }
+            if (!__result.otherMods.Contains(RelayCrystalSphereRecovery.Capability, StringComparer.Ordinal))
+            {
+                __result.otherMods.Add(RelayCrystalSphereRecovery.Capability);
+            }
+            if (!__result.otherMods.Contains(RelayBlitzShopResync.Capability, StringComparer.Ordinal))
+            {
+                __result.otherMods.Add(RelayBlitzShopResync.Capability);
+            }
+            if (!__result.otherMods.Contains(RelaySettledTreasureResync.Capability, StringComparer.Ordinal))
+            {
+                __result.otherMods.Add(RelaySettledTreasureResync.Capability);
+            }
+            if (!__result.otherMods.Contains(RelaySpecialEventResync.Capability, StringComparer.Ordinal))
+            {
+                __result.otherMods.Add(RelaySpecialEventResync.Capability);
+            }
+            if (!__result.otherMods.Contains(RelayPendingCardReward.Capability, StringComparer.Ordinal))
+            {
+                __result.otherMods.Add(RelayPendingCardReward.Capability);
+            }
+            if (!__result.otherMods.Contains(RelayPendingCardReward.RewardGroupsCapability, StringComparer.Ordinal))
+            {
+                __result.otherMods.Add(RelayPendingCardReward.RewardGroupsCapability);
+            }
+            if (!__result.otherMods.Contains(RelayPendingCardReward.ProgressCapability, StringComparer.Ordinal))
+            {
+                __result.otherMods.Add(RelayPendingCardReward.ProgressCapability);
+            }
+            if (!__result.otherMods.Contains(RelayPendingDeckChoice.Capability, StringComparer.Ordinal))
+            {
+                __result.otherMods.Add(RelayPendingDeckChoice.Capability);
+            }
+            if (!__result.otherMods.Contains(RelayPendingCardReward.ParallelCapability, StringComparer.Ordinal))
+            {
+                __result.otherMods.Add(RelayPendingCardReward.ParallelCapability);
+            }
+            if (!__result.otherMods.Contains(RelayRewardRestorer.SlotsCapability, StringComparer.Ordinal))
+            {
+                __result.otherMods.Add(RelayRewardRestorer.SlotsCapability);
+            }
+            if (!__result.otherMods.Contains(RelayEventRewardOffer.ChoiceCapability, StringComparer.Ordinal))
+            {
+                __result.otherMods.Add(RelayEventRewardOffer.ChoiceCapability);
+            }
+            if (!__result.otherMods.Contains(RelayPendingCardReward.AcquiredRelicCapability, StringComparer.Ordinal))
+            {
+                __result.otherMods.Add(RelayPendingCardReward.AcquiredRelicCapability);
+            }
+            if (!__result.otherMods.Contains(RelayPendingDeckChoice.ShopRelicCapability, StringComparer.Ordinal))
+            {
+                __result.otherMods.Add(RelayPendingDeckChoice.ShopRelicCapability);
+            }
+            if (!__result.otherMods.Contains(RelayPendingDeckChoice.ShopRelicOfferCapability, StringComparer.Ordinal))
+            {
+                __result.otherMods.Add(RelayPendingDeckChoice.ShopRelicOfferCapability);
             }
 
             List<string>? gameplayMods = __result.gameplayAffectingMods;
@@ -222,16 +305,7 @@ internal static class RelayPatches
                 return;
             }
 
-            RelaySteamNames.RequestInformation(playerId);
-            __result = RelayText.Get("default.player");
-            if (RunManager.Instance.DebugOnlyGetState() is { } run)
-            {
-                int position = RelaySettlementOrder.GetSettlementPosition(run.Players, playerId);
-                if (position > 0)
-                {
-                    __result = RelayText.Get("default.player_number", position);
-                }
-            }
+            __result = RelayNameDirectory.GetUnknownPlayerName(playerId);
         }
     }
 }

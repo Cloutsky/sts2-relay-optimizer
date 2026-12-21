@@ -1,4 +1,5 @@
 using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Entities.Merchant;
 using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Multiplayer.Serialization;
@@ -224,6 +225,8 @@ internal struct RelayShopEntryResumeState : IPacketSerializable
     public int cost;
     public ModelId modelId;
     public SerializableCard card;
+    public BlitzMerchantEntryType blitzType;
+    public int blitzAmount;
 
     public void Serialize(PacketWriter writer)
     {
@@ -243,6 +246,11 @@ internal struct RelayShopEntryResumeState : IPacketSerializable
         if (hasCard)
         {
             writer.Write(card);
+        }
+        if (category == RelayBlitzShopResync.EntryCategory)
+        {
+            writer.WriteEnum(blitzType);
+            writer.WriteInt(blitzAmount);
         }
     }
 
@@ -265,6 +273,11 @@ internal struct RelayShopEntryResumeState : IPacketSerializable
         if (hasCard)
         {
             card = reader.Read<SerializableCard>();
+        }
+        if (category == RelayBlitzShopResync.EntryCategory)
+        {
+            blitzType = reader.ReadEnum<BlitzMerchantEntryType>();
+            blitzAmount = reader.ReadInt();
         }
     }
 }
@@ -471,6 +484,13 @@ internal struct RelayRoomResumeState : IPacketSerializable
     }
 }
 
+internal enum RelayMapResumeMode : byte
+{
+    None,
+    Selection,
+    CompletedRoom
+}
+
 internal struct RelayRunResumeMessage : INetMessage
 {
     public long runStartTime;
@@ -499,6 +519,8 @@ internal struct RelayRunResumeMessage : INetMessage
     public List<RelayMapDrawingModeState> mapDrawingModes;
     public List<RelayPlayerRewardsResumeState> rewards;
     public RelayRoomResumeState room;
+    public RelayMapResumeMode mapResumeMode;
+    public RelayActChangeResumeState? actChange;
 
     public bool ShouldBroadcast => false;
 
@@ -566,6 +588,16 @@ internal struct RelayRunResumeMessage : INetMessage
             writer.Write(state);
         }
         writer.Write(room);
+        if (mapResumeMode != RelayMapResumeMode.None || actChange != null)
+        {
+            writer.WriteByte((byte)mapResumeMode);
+        }
+        if (actChange is { } change)
+        {
+            writer.WriteInt(change.ActIndex);
+            writer.WriteInt(change.LastTransitioningActIndex);
+            WriteIds(writer, change.ReadyPlayerIds);
+        }
     }
 
     public void Deserialize(PacketReader reader)
@@ -629,6 +661,36 @@ internal struct RelayRunResumeMessage : INetMessage
             rewards.Add(reader.Read<RelayPlayerRewardsResumeState>());
         }
         room = reader.Read<RelayRoomResumeState>();
+        // Legacy messages end here with at most seven padding bits.
+        mapResumeMode = reader.Buffer.Length * 8L - reader.BitPosition >= 8
+            ? (RelayMapResumeMode)reader.ReadByte() : RelayMapResumeMode.None;
+        if (!Enum.IsDefined(mapResumeMode))
+        {
+            throw new InvalidDataException("未知的地图恢复模式。");
+        }
+        actChange = null;
+        long remainingBits = reader.Buffer.Length * 8L - reader.BitPosition;
+        if (remainingBits >= 8)
+        {
+            const int headerBits = 3 * 32;
+            if (remainingBits < headerBits)
+            {
+                throw new InvalidDataException("换幕准备快照不完整。");
+            }
+            int actIndex = reader.ReadInt();
+            int lastTransition = reader.ReadInt();
+            int readyCount = reader.ReadInt();
+            if (readyCount <= 0 || readyCount > (remainingBits - headerBits) / 64)
+            {
+                throw new InvalidDataException("换幕准备快照的玩家数无效。");
+            }
+            List<ulong> ready = new(readyCount);
+            for (int i = 0; i < readyCount; i++)
+            {
+                ready.Add(reader.ReadULong());
+            }
+            actChange = new RelayActChangeResumeState(actIndex, lastTransition, ready);
+        }
     }
 
     private static void WriteIds(PacketWriter writer, List<ulong>? ids)

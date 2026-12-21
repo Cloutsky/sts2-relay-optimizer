@@ -234,6 +234,7 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
     public static RelayHostRuntime? Active => _active;
 
     internal NetHostGameService NetService => _netService;
+    internal RelayNameDirectory? Names => _names;
 
     public static async Task<NetErrorInfo?> StartAsync(
         NetHostGameService netService,
@@ -357,8 +358,6 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
         _roomId = RelayApi.ReadString(response, "roomId");
         _hostToken = RelayApi.ReadString(response, "hostToken");
         _returnHostKey = RelayApi.ReadString(response, "returnHostKey");
-        RelayRejoinPolicy.Set(
-            RelayApi.ReadBool(response, "reconnectEnabled"));
         string controlToken = RelayApi.ReadString(response, "controlToken");
         if (string.IsNullOrWhiteSpace(_roomId) ||
             string.IsNullOrWhiteSpace(_hostToken) ||
@@ -406,6 +405,7 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
         _transport.MarkConnected();
 
         _names = RelayNameDirectory.BeginSession(1, _nickname);
+        RelayRejoinPolicy.Set(RelayApi.ReadBool(response, "reconnectEnabled"));
         foreach (RelaySavedSlot slot in savedSlots.Where(slot => !slot.IsHost))
         {
             _names.Register(slot.NetId, slot.Name);
@@ -499,16 +499,16 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
         {
             _names?.ApplyRoster(RelayApi.ParseRoster(element));
         }
-        else if (eventName == "network_state")
+        else if (eventName == "network_state" && _names is { IsCurrent: true })
         {
             RelayNetworkPause.Set(
                 RelayApi.ReadBool(element, "paused"));
         }
-        else if (eventName == "room_closed")
+        else if (eventName == "room_closed" && _names is { IsCurrent: true })
         {
             RelayNetworkPause.Reset();
         }
-        else if (eventName == "reconnect_state")
+        else if (eventName == "reconnect_state" && _names is { IsCurrent: true })
         {
             RelayRejoinPolicy.ApplyState(element);
         }
@@ -682,9 +682,11 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
             await RelayRuntimeHelpers.BestEffortAsync(_stateTask);
         }
         _stateSignal.Dispose();
-        _names?.EndSession();
-        RelayNetworkPause.Reset();
-        RelayRejoinPolicy.Reset();
+        if (_names?.EndSession() == true)
+        {
+            RelayNetworkPause.Reset();
+            RelayRejoinPolicy.Reset();
+        }
         _cts.Dispose();
         if (ReferenceEquals(_active, this))
         {
@@ -819,10 +821,11 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
         _data ?? throw new InvalidOperationException("WebSocket 数据连接尚未建立。");
 
     internal string RoomId => _roomId;
+    internal RelayNameDirectory? Names => _names;
     internal RelayLobbyEndpoint LobbyEndpoint =>
         new(_serverHost, _serverPort, _roomId, "clientToken", _clientToken, _control);
     internal bool HasReturnRun { get; private set; }
-    internal bool ReturningLive { get; private set; }
+    internal bool IsRejoining { get; private set; }
     internal void EndReturnRun()
     {
         HasReturnRun = false;
@@ -927,7 +930,7 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
         CancellationToken cancellationToken)
     {
         _netId = netId;
-        ReturningLive = returnKey != null && !string.IsNullOrEmpty(rejoinToken);
+        IsRejoining = !string.IsNullOrEmpty(rejoinToken);
         _hostName = room.HostName;
         JsonObject join = new()
         {
@@ -991,8 +994,9 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
                 ["clientToken"] = _clientToken
             },
             cancellationToken);
-        RelayRejoinPolicy.Set(RelayApi.ReadBool(response, "reconnectEnabled"));
+        cancellationToken.ThrowIfCancellationRequested();
         _names = RelayNameDirectory.BeginSession(netId, nickname);
+        RelayRejoinPolicy.Set(RelayApi.ReadBool(response, "reconnectEnabled"));
         _names.ApplyRoster(RelayApi.ParseRoster(response));
         _control.EventReceived += HandleControlEvent;
         _control.ResumeRejected += HandleResumeRejected;
@@ -1017,7 +1021,7 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
         {
             _names?.ApplyRoster(RelayApi.ParseRoster(element));
         }
-        else if (eventName == "network_state")
+        else if (eventName == "network_state" && _names is { IsCurrent: true })
         {
             RelayNetworkPause.Set(
                 RelayApi.ReadBool(element, "paused"));
@@ -1025,7 +1029,10 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
         else if (eventName == "room_closed")
         {
             RelayRejoinStore.Forget(_serverHost, _serverPort, _roomId, _rejoinToken);
-            RelayNetworkPause.Reset();
+            if (_names is { IsCurrent: true })
+            {
+                RelayNetworkPause.Reset();
+            }
         }
         else if (eventName == "client_expired" &&
                  ulong.TryParse(
@@ -1036,7 +1043,7 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
             RelayRejoinStore.Forget(_serverHost, _serverPort, _roomId, _rejoinToken);
             _data?.Close("client_expired");
         }
-        else if (eventName == "reconnect_state")
+        else if (eventName == "reconnect_state" && _names is { IsCurrent: true })
         {
             RelayRejoinPolicy.ApplyState(element);
         }
@@ -1046,7 +1053,10 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
     {
         RelayLog.Warn($"玩家控制会话无法恢复：{message}");
         RelayRejoinStore.Forget(_serverHost, _serverPort, _roomId, _rejoinToken);
-        RelayNetworkPause.Reset();
+        if (_names is { IsCurrent: true })
+        {
+            RelayNetworkPause.Reset();
+        }
         _data?.Close("control_resume_rejected");
     }
 
@@ -1070,9 +1080,11 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
         {
             await _control.DisposeAsync();
         }
-        _names?.EndSession();
-        RelayNetworkPause.Reset();
-        RelayRejoinPolicy.Reset();
+        if (_names?.EndSession() == true)
+        {
+            RelayNetworkPause.Reset();
+            RelayRejoinPolicy.Reset();
+        }
         _cts.Dispose();
     }
 }

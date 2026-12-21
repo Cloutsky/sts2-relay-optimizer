@@ -45,6 +45,7 @@ internal sealed class WebSocketNetClient : NetClient
         {
             throw new IOException("游戏数据通道在就绪前关闭。");
         }
+        cancellationToken.ThrowIfCancellationRequested();
         _connected = true;
         RelayLog.Info("WebSocket 游戏数据通道已连接，开始大厅握手。");
         _handler.OnConnectedToHost();
@@ -130,7 +131,7 @@ internal sealed class WebSocketNetClient : NetClient
         _connected = false;
         bool leaveRoom = ShouldLeaveRoom(reason) &&
             !(reason == NetError.Quit && _runtime.HasReturnRun) &&
-            !(reason == NetError.CancelledJoin && _runtime.ReturningLive);
+            !(reason == NetError.CancelledJoin && _runtime.IsRejoining);
         _runtime.Data.Close(reason.ToString());
         _ = FinishDisconnectAsync(leaveRoom);
         if (notifyLocally)

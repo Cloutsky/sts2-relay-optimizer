@@ -1,0 +1,10 @@
+{
+  "id": "relay_rejoin_driver",
+  "name": "Relay Rejoin Driver",
+  "author": "Cloutsky",
+  "version": "1.0.0",
+  "has_dll": true,
+  "has_pck": false,
+  "affects_gameplay": false,
+  "dependencies": [{"id": "sts2_relay_optimizer", "min_version": null}]
+}

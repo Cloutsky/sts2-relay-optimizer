@@ -32,14 +32,18 @@ internal sealed class RelayLobbyTools
     private static Texture2D? _modsIcon;
     private static Texture2D? _reminderIcon;
 
-    private static readonly ConditionalWeakTable<object, LobbyBinding> Bindings = new();
+    private static readonly ConditionalWeakTable<Control, ScreenLobby> ScreenLobbies = new();
     private static readonly ConditionalWeakTable<Button, RelayModPreview> Previews = new();
     private static RelayLobbyTools? _active;
 
-    private sealed class LobbyBinding
+    private sealed class ScreenLobby
+    {
+        internal LobbyBinding? Current;
+    }
+
+    private sealed record LobbyBinding(object Lobby, INetGameService Service, Func<IEnumerable<ulong>> PlayerIds)
     {
         internal RelayLobbyTools? Tools;
-        internal bool Closed;
     }
 
     private readonly INetGameService _service;
@@ -134,9 +138,17 @@ internal sealed class RelayLobbyTools
 
         private static void Prefix(object __instance)
         {
-            if (Bindings.TryGetValue(__instance, out LobbyBinding? binding))
+            Control? screen = __instance switch
             {
-                binding.Closed = true;
+                StartRunLobby lobby => lobby.LobbyListener as Control,
+                LoadRunLobby lobby => lobby.LobbyListener as Control,
+                _ => null
+            };
+            if (screen != null && ScreenLobbies.TryGetValue(screen, out ScreenLobby? owner) &&
+                ReferenceEquals(owner.Current?.Lobby, __instance))
+            {
+                LobbyBinding binding = owner.Current!;
+                owner.Current = null;
                 binding.Tools?.Close();
             }
         }
@@ -144,21 +156,45 @@ internal sealed class RelayLobbyTools
 
     private static void Bind(object lobby, Control screen, INetGameService service, Func<IEnumerable<ulong>> playerIds)
     {
-        if (service is not (NetHostGameService or NetClientGameService) ||
-            !Bindings.TryAdd(lobby, new LobbyBinding()))
+        if (service is not (NetHostGameService or NetClientGameService))
         {
             return;
         }
 
-        LobbyBinding binding = Bindings.GetOrCreateValue(lobby);
+        ScreenLobby owner = ScreenLobbies.GetValue(screen, static control =>
+        {
+            ScreenLobby state = new();
+            control.VisibilityChanged += () => EnsureControls(control, state);
+            return state;
+        });
+        if (ReferenceEquals(owner.Current?.Lobby, lobby))
+        {
+            return;
+        }
+        LobbyBinding? previous = owner.Current;
+        LobbyBinding binding = new(lobby, service, playerIds);
+        owner.Current = binding;
+        previous?.Tools?.Close();
         Callable.From(() =>
         {
-            if (!binding.Closed && GodotObject.IsInstanceValid(screen) && !screen.IsQueuedForDeletion())
+            if (ReferenceEquals(owner.Current, binding))
             {
-                _active?.Close();
-                binding.Tools = _active = new RelayLobbyTools(screen, service, playerIds);
+                EnsureControls(screen, owner);
             }
         }).CallDeferred();
+    }
+
+    private static void EnsureControls(Control screen, ScreenLobby owner)
+    {
+        if (owner.Current is not { } binding || !binding.Service.IsConnected ||
+            binding.Tools is { _closed: false } || !GodotObject.IsInstanceValid(screen) ||
+            screen.IsQueuedForDeletion() || !screen.IsVisibleInTree())
+        {
+            return;
+        }
+
+        binding.Tools = _active = new RelayLobbyTools(screen, binding.Service, binding.PlayerIds);
+        binding.Tools.UpdateRoster();
     }
 
     internal static bool TryGetPlayerName(PlatformType platform, ulong id, out string name)
@@ -182,16 +218,11 @@ internal sealed class RelayLobbyTools
             _ => null
         };
         _channel = new RelayLobbyChannel(service, Receive);
-        _channel.Attach();
-
         _controls = new Control
         {
             Name = ControlsName,
             MouseFilter = Control.MouseFilterEnum.Ignore
         };
-        screen.AddChild(_controls);
-        _controls.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect);
-
         _modsIcon ??= ReadNativeButtonTexture(NSettingsScreen.AssetPaths[0], "ModdingButton", "Image");
         _reminderIcon ??= ReadNativeButtonTexture("res://scenes/rooms/combat_room.tscn", "PingButton", "Visuals/Image");
         Button modsButton = CreateLobbyButton("lobby.mods", _modsIcon);
@@ -221,9 +252,11 @@ internal sealed class RelayLobbyTools
         Godot.Timer timer = new() { WaitTime = 0.5, Autostart = true };
         _controls.AddChild(timer);
         timer.Timeout += UpdateRoster;
+        screen.AddChild(_controls);
+        _controls.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect);
         _controls.TreeExiting += () => Close(removeControls: false);
         _service.Disconnected += OnDisconnected;
-        UpdateRoster();
+        _channel.Attach();
     }
 
     private void OnDisconnected(MegaCrit.Sts2.Core.Entities.Multiplayer.NetErrorInfo _) => Close();
@@ -250,6 +283,7 @@ internal sealed class RelayLobbyTools
         if (removeControls && GodotObject.IsInstanceValid(_controls))
         {
             _controls.Hide();
+            _controls.GetParent()?.RemoveChild(_controls);
             _controls.QueueFree();
         }
     }
@@ -470,18 +504,21 @@ internal sealed class RelayLobbyTools
 
     private static Texture2D? ReadNativeButtonTexture(string path, string buttonName, string imagePath)
     {
-        if (ResourceLoader.Load<PackedScene>(path)?.Instantiate() is not { } scene)
-        {
-            return null;
-        }
+        Node? scene = null;
         try
         {
-            return scene.FindChild(buttonName, recursive: true, owned: false)
+            scene = ResourceLoader.Load<PackedScene>(path)?.Instantiate();
+            return scene?.FindChild(buttonName, recursive: true, owned: false)
                 ?.GetNodeOrNull<TextureRect>(imagePath)?.Texture;
+        }
+        catch (Exception error)
+        {
+            RelayLog.Warn($"无法加载大厅按钮图标：{error.Message}");
+            return null;
         }
         finally
         {
-            scene.Free();
+            scene?.Free();
         }
     }
 

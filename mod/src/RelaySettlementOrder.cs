@@ -4,6 +4,7 @@ using HarmonyLib;
 using MegaCrit.Sts2.addons.mega_text;
 using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.Helpers;
 using MegaCrit.Sts2.Core.Nodes.Multiplayer;
 using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.Platform;
@@ -14,6 +15,33 @@ internal static class RelaySettlementOrder
 {
     private const string BadgeName = "RelaySettlementOrder";
     private sealed record Badge(MegaLabel Nameplate, Label Number);
+
+    [HarmonyPatch(typeof(NMultiplayerPlayerExpandedState), nameof(NMultiplayerPlayerExpandedState._Ready))]
+    private static class ExpandedPlayerNamePatch
+    {
+        private static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
+        {
+            var native = AccessTools.Method(typeof(PlatformUtil), nameof(PlatformUtil.GetPlayerName));
+            var replacement = AccessTools.Method(typeof(ExpandedPlayerNamePatch), nameof(GetPlayerName));
+            bool replaced = false;
+            foreach (CodeInstruction instruction in instructions)
+            {
+                if (instruction.Calls(native))
+                {
+                    instruction.operand = replacement;
+                    replaced = true;
+                }
+                yield return instruction;
+            }
+            if (!replaced)
+            {
+                RelayLog.Warn("卡组详情的原版昵称调用已变化，未替换该调用。");
+            }
+        }
+
+        private static string GetPlayerName(PlatformType platform, ulong netId) =>
+            RelayNameDirectory.GetRunPlayerName(platform, netId).EscapeBbcodeTags();
+    }
 
     [HarmonyPatch(typeof(NMultiplayerPlayerStateContainer), nameof(NMultiplayerPlayerStateContainer.Initialize))]
     private static class PlayerListPatch
@@ -99,7 +127,7 @@ internal static class RelaySettlementOrder
 
                 if (RunManager.Instance.NetService is { } service)
                 {
-                    string name = PlatformUtil.GetPlayerNameRaw(service.Platform, id);
+                    string name = RelayNameDirectory.GetRunPlayerName(service.Platform, id);
                     if (badge.Nameplate.Text != name)
                     {
                         badge.Nameplate.SetTextAutoSize(name);

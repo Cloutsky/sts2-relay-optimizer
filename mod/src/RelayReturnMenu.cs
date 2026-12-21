@@ -28,7 +28,8 @@ internal static class RelayReturnMenu
         private static void Postfix(NMultiplayerSubmenu __instance)
         {
             NSubmenuButton source = __instance.GetNode<NSubmenuButton>("ButtonContainer/LoadButton");
-            NSubmenuButton button = CloneCard(source, "RelayReturnButton");
+            NSubmenuButton join = __instance.GetNode<NSubmenuButton>("ButtonContainer/JoinButton");
+            NSubmenuButton button = CloneCard(source, "RelayReturnButton", join);
             Node parent = source.GetParent();
             parent.AddChild(button);
             parent.MoveChild(button, 0);
@@ -41,7 +42,7 @@ internal static class RelayReturnMenu
         }
     }
 
-    internal static NSubmenuButton CloneCard(NSubmenuButton source, string name)
+    internal static NSubmenuButton CloneCard(NSubmenuButton source, string name, NSubmenuButton? colorSource = null)
     {
         NSubmenuButton button = (NSubmenuButton)source.Duplicate(
             (int)(Node.DuplicateFlags.Scripts | Node.DuplicateFlags.UseInstantiation));
@@ -54,7 +55,7 @@ internal static class RelayReturnMenu
             child.UniqueNameInOwner = true;
         }
         Control background = button.GetNode<Control>("BgPanel");
-        if (background.Material is { } material)
+        if ((colorSource ?? source).GetNode<Control>("BgPanel").Material is { } material)
         {
             background.Material = (Material)material.Duplicate();
         }
