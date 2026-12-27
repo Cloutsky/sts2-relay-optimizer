@@ -1,3 +1,5 @@
+using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Godot;
@@ -14,9 +16,10 @@ namespace Sts2RelayOptimizer;
 
 internal sealed class RelayRematch
 {
+    private const float ButtonScale = 1.5f;
     private static readonly AsyncLocal<bool> ReturningToMenu = new();
+    private static readonly ConditionalWeakTable<NGameOverScreen, RelayRematch> ActiveScreens = new();
     private readonly NGameOverScreen _screen;
-    private readonly NReturnToMainMenuButton _mainMenuButton;
     private readonly RelayLobbyEndpoint _endpoint;
     private readonly bool _isHost;
     private readonly ulong _playerId;
@@ -26,10 +29,13 @@ internal sealed class RelayRematch
     private readonly Label? _buttonLabel;
     private readonly Dictionary<ulong, TextureRect> _portraits = new();
     private readonly CancellationTokenSource _lifetime = new();
+    private Task? _introTask;
+    private Task? _summaryTask;
     private bool? _pendingVote;
     private bool _voted;
     private bool _polling;
     private bool _finished;
+    private bool _leaving;
 
     [HarmonyPatch(typeof(NMainMenu), "CheckCommandLineArgs")]
     private static class MenuArgumentsPatch
@@ -56,7 +62,40 @@ internal sealed class RelayRematch
             };
             if (endpoint != null)
             {
-                _ = new RelayRematch(__instance, ____runState, endpoint, service.NetId);
+                try
+                {
+                    ActiveScreens.Add(__instance, new RelayRematch(__instance, ____runState, endpoint, service.NetId));
+                }
+                catch (Exception error)
+                {
+                    RelayLog.Warn($"无法添加再来一局按钮：{error.GetType().Name}。");
+                }
+            }
+        }
+    }
+
+    [HarmonyPatch]
+    private static class SettlementTasksPatch
+    {
+        private static IEnumerable<MethodBase> TargetMethods()
+        {
+            yield return AccessTools.Method(typeof(NGameOverScreen), "AnimateIn");
+            yield return AccessTools.Method(typeof(NGameOverScreen), "AnimateRunSummary");
+        }
+
+        private static void Postfix(NGameOverScreen __instance, MethodBase __originalMethod, Task __result)
+        {
+            if (!ActiveScreens.TryGetValue(__instance, out RelayRematch? rematch))
+            {
+                return;
+            }
+            if (__originalMethod.Name == "AnimateIn")
+            {
+                rematch._introTask = __result;
+            }
+            else
+            {
+                rematch._summaryTask = __result;
             }
         }
     }
@@ -69,16 +108,13 @@ internal sealed class RelayRematch
         _playerId = playerId;
         _mode = run.GameMode;
         _custom = run.IsCustomGame;
-        _mainMenuButton = screen.GetNode<NReturnToMainMenuButton>("%MainMenuButton");
+        NReturnToMainMenuButton mainMenuButton = screen.GetNode<NReturnToMainMenuButton>("%MainMenuButton");
         Texture2D? rewardSkipTexture = ReadRewardSkipTexture();
-        bool rewardSkipStyle = rewardSkipTexture != null;
-        HBoxContainer row = new() { Alignment = BoxContainer.AlignmentMode.End };
-        screen.GetNode<Control>("%Ui").AddChild(row);
-        row.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.BottomRight);
-        row.OffsetLeft = rewardSkipStyle ? -800 : -640;
-        row.OffsetRight = -44;
-        row.OffsetTop = rewardSkipStyle ? -216 : -164;
-        row.OffsetBottom = -108;
+        HBoxContainer row = new()
+        {
+            Alignment = BoxContainer.AlignmentMode.End,
+            MouseFilter = Control.MouseFilterEnum.Ignore
+        };
         row.AddThemeConstantOverride("separation", 10);
 
         foreach (var player in run.Players)
@@ -90,6 +126,7 @@ internal sealed class RelayRematch
                 ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
                 StretchMode = TextureRect.StretchModeEnum.KeepAspectCentered,
                 SizeFlagsVertical = Control.SizeFlags.ShrinkCenter,
+                MouseFilter = Control.MouseFilterEnum.Ignore,
                 Visible = false
             };
             row.AddChild(icon);
@@ -97,24 +134,30 @@ internal sealed class RelayRematch
         }
         _button = RelaySettingsUi.MakeButton("rematch.button");
         _button.Name = "RelayRematchButton";
-        if (rewardSkipStyle)
+        if (GodotObject.IsInstanceValid(rewardSkipTexture))
         {
-            ApplyRewardSkipStyle(_button, rewardSkipTexture!);
+            ApplyRewardSkipStyle(_button, rewardSkipTexture);
             _buttonLabel = CreateRewardSkipLabel();
             _button.AddChild(_buttonLabel);
             _buttonLabel.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect);
-            _buttonLabel.OffsetLeft = 46;
-            _buttonLabel.OffsetRight = -44;
+            _buttonLabel.OffsetLeft = 46 * ButtonScale;
+            _buttonLabel.OffsetRight = -44 * ButtonScale;
         }
         else
         {
-            _button.Icon = _mainMenuButton.GetNodeOrNull<TextureRect>("Image")?.Texture;
-            _button.ExpandIcon = true;
-            _button.AddThemeConstantOverride("icon_max_width", 42);
+            _button.CustomMinimumSize = new Vector2(100, 56) * ButtonScale;
+            _button.AddThemeFontSizeOverride("font_size", (int)(22 * ButtonScale));
             RelayText.ApplyFont(_button);
         }
         _button.Hide();
         row.AddChild(_button);
+        // Keep the vote visible independently of the native summary fade and controls.
+        screen.AddChild(row);
+        row.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.BottomRight);
+        row.OffsetLeft = -800;
+        row.OffsetRight = -44;
+        row.OffsetTop = -108 - _button.CustomMinimumSize.Y;
+        row.OffsetBottom = -108;
         _button.Pressed += () =>
         {
             _pendingVote = !_voted;
@@ -124,17 +167,22 @@ internal sealed class RelayRematch
 
         Godot.Timer timer = new() { WaitTime = 0.75, Autostart = true };
         row.AddChild(timer);
-        timer.Timeout += () => _ = TaskHelper.RunSafely(PollAsync());
+        void Refresh() => _ = TaskHelper.RunSafely(PollAsync());
+        timer.Timeout += Refresh;
+        screen.VisibilityChanged += Refresh;
+        mainMenuButton.Released += _ => _leaving = true;
         row.TreeExiting += () =>
         {
+            screen.VisibilityChanged -= Refresh;
             _lifetime.Cancel();
             _lifetime.Dispose();
         };
+        Callable.From(Refresh).CallDeferred();
     }
 
     private async Task PollAsync()
     {
-        if (_polling || _finished || _lifetime.IsCancellationRequested || !_mainMenuButton.IsVisibleInTree())
+        if (_polling || _finished || _leaving || _lifetime.IsCancellationRequested || !_screen.IsVisibleInTree())
         {
             return;
         }
@@ -144,7 +192,7 @@ internal sealed class RelayRematch
         try
         {
             JsonElement response = await RequestAsync(_endpoint, _lifetime.Token, vote);
-            if (_lifetime.IsCancellationRequested)
+            if (_leaving || _lifetime.IsCancellationRequested || !_screen.IsVisibleInTree())
             {
                 return;
             }
@@ -200,18 +248,23 @@ internal sealed class RelayRematch
 
     private static Texture2D? ReadRewardSkipTexture()
     {
-        if (ResourceLoader.Load<PackedScene>("res://scenes/ui/proceed_button.tscn")?
-                .Instantiate() is not Control scene)
-        {
-            return null;
-        }
+        Node? scene = null;
         try
         {
-            return scene.GetNodeOrNull<TextureRect>("Image")?.Texture;
+            scene = ResourceLoader.Load<PackedScene>("res://scenes/ui/proceed_button.tscn")?.Instantiate();
+            return scene?.GetNodeOrNull<TextureRect>("Image")?.Texture;
+        }
+        catch (Exception error)
+        {
+            RelayLog.Warn($"无法加载再来一局按钮图标：{error.GetType().Name}。");
+            return null;
         }
         finally
         {
-            scene.Free();
+            if (GodotObject.IsInstanceValid(scene))
+            {
+                scene.Free();
+            }
         }
     }
 
@@ -222,7 +275,7 @@ internal sealed class RelayRematch
         button.ExpandIcon = true;
         button.IconAlignment = HorizontalAlignment.Center;
         button.VerticalIconAlignment = VerticalAlignment.Center;
-        button.CustomMinimumSize = new Vector2(269, 108);
+        button.CustomMinimumSize = new Vector2(269, 108) * ButtonScale;
         StyleBoxEmpty transparent = new();
         foreach (string state in new[] { "normal", "hover", "pressed", "disabled", "focus" })
         {
@@ -246,19 +299,19 @@ internal sealed class RelayRematch
             MouseFilter = Control.MouseFilterEnum.Ignore
         };
         Font? font = ResourceLoader.Load<Font>("res://themes/kreon_bold_glyph_space_one.tres");
-        if (font != null)
+        if (GodotObject.IsInstanceValid(font))
         {
             label.AddThemeFontOverride("font", font);
         }
         RelayText.ApplyFont(label);
-        label.AddThemeFontSizeOverride("font_size", 34);
+        label.AddThemeFontSizeOverride("font_size", (int)(34 * ButtonScale));
         label.AddThemeColorOverride("font_color", new Color(1f, 0.964706f, 0.886275f));
         label.AddThemeColorOverride("font_shadow_color", new Color(0f, 0f, 0f, 0.12549f));
         label.AddThemeColorOverride("font_outline_color", new Color(0.34f, 0.06154f, 0.0306f));
-        label.AddThemeConstantOverride("shadow_offset_x", 3);
-        label.AddThemeConstantOverride("shadow_offset_y", 2);
-        label.AddThemeConstantOverride("outline_size", 12);
-        label.AddThemeConstantOverride("shadow_outline_size", 12);
+        label.AddThemeConstantOverride("shadow_offset_x", (int)Mathf.Round(3 * ButtonScale));
+        label.AddThemeConstantOverride("shadow_offset_y", (int)(2 * ButtonScale));
+        label.AddThemeConstantOverride("outline_size", (int)(12 * ButtonScale));
+        label.AddThemeConstantOverride("shadow_outline_size", (int)(12 * ButtonScale));
         return label;
     }
 
@@ -290,8 +343,28 @@ internal sealed class RelayRematch
         {
             return;
         }
+        CancellationToken lifetime = _lifetime.Token;
         try
         {
+            if (_introTask != null)
+            {
+                await _introTask.WaitAsync(lifetime);
+            }
+            if (_leaving || lifetime.IsCancellationRequested)
+            {
+                return;
+            }
+            // The native summary saves badges and unlock progress during its animations.
+            if (_summaryTask == null)
+            {
+                AccessTools.Method(typeof(NGameOverScreen), "OpenSummaryScreen")!.Invoke(_screen, [null]);
+            }
+            Task summary = _summaryTask ?? throw new InvalidOperationException("Game over summary did not start.");
+            await summary.WaitAsync(lifetime);
+            if (_leaving || lifetime.IsCancellationRequested || !GodotObject.IsInstanceValid(_screen))
+            {
+                return;
+            }
             if (_isHost)
             {
                 RunManager.Instance.NetService.Disconnect(NetError.QuitGameOver);
@@ -351,6 +424,10 @@ internal sealed class RelayRematch
                 }
                 await Task.Delay(750, wait.Token);
             }
+        }
+        catch (OperationCanceledException error) when (error.CancellationToken == lifetime)
+        {
+            return;
         }
         catch (Exception error)
         {

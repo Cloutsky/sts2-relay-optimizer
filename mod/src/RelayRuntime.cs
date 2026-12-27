@@ -702,8 +702,9 @@ internal sealed class RelayClientInitializer : IClientConnectionInitializer
     private readonly string _nickname;
     private readonly string? _rejoinToken;
     private readonly RelayGuestReturn? _returnRun;
-    private readonly Action<JsonElement, RelayLobbyEndpoint>? _lobbyPreview;
     private readonly RelayLobbyEndpoint? _rematchOrigin;
+    private readonly TaskCompletionSource<RelayLobbyEndpoint> _endpointReady =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public RelayClientInitializer(
         RelayRoomInfo room,
@@ -711,7 +712,6 @@ internal sealed class RelayClientInitializer : IClientConnectionInitializer
         string nickname,
         string? rejoinToken,
         RelayGuestReturn? returnRun = null,
-        Action<JsonElement, RelayLobbyEndpoint>? lobbyPreview = null,
         RelayLobbyEndpoint? rematchOrigin = null)
     {
         _room = room;
@@ -719,13 +719,15 @@ internal sealed class RelayClientInitializer : IClientConnectionInitializer
         _nickname = nickname;
         _rejoinToken = rejoinToken;
         _returnRun = returnRun;
-        _lobbyPreview = lobbyPreview;
         _rematchOrigin = rematchOrigin;
     }
 
     public PlatformType Platform => PlatformType.None;
 
     public bool IsRejoin => !string.IsNullOrWhiteSpace(_rejoinToken);
+
+    // Observers can use the assigned seat independently. Never run their code on the handshake stack.
+    internal Task<RelayLobbyEndpoint> EndpointReady => _endpointReady.Task;
 
     public ulong? GetHostId() => 1;
 
@@ -742,9 +744,9 @@ internal sealed class RelayClientInitializer : IClientConnectionInitializer
                 _nickname,
                 _rejoinToken,
                 _returnRun,
-                _lobbyPreview,
                 _rematchOrigin,
                 cancelToken);
+            _endpointReady.TrySetResult(runtime.LobbyEndpoint with { Control = null });
             WebSocketNetClient client = new(
                 netService,
                 runtime,
@@ -891,7 +893,6 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
         string nickname,
         string? rejoinToken,
         RelayGuestReturn? returnRun,
-        Action<JsonElement, RelayLobbyEndpoint>? lobbyPreview,
         RelayLobbyEndpoint? rematchOrigin,
         CancellationToken cancellationToken)
     {
@@ -907,7 +908,6 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
                 nickname,
                 rejoinToken,
                 returnRun?.Key,
-                lobbyPreview,
                 rematchOrigin?.Token,
                 cancellationToken);
             return runtime;
@@ -925,7 +925,6 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
         string nickname,
         string? rejoinToken,
         string? returnKey,
-        Action<JsonElement, RelayLobbyEndpoint>? lobbyPreview,
         string? rematchToken,
         CancellationToken cancellationToken)
     {
@@ -943,7 +942,6 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
             ["featureVersion"] = RelayBuildInfo.FeatureVersion,
             ["reconnectEnabled"] = RelayConfig.ReconnectEnabled,
             ["rejoinToken"] = rejoinToken ?? string.Empty,
-            ["lobbyPreview"] = lobbyPreview != null,
             ["joinRequestId"] = Guid.NewGuid().ToString("N")
         };
         if (returnKey != null)
@@ -1006,12 +1004,6 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
             "/ws/data",
             controlToken);
         _control.StartReceiving();
-        if (!cancellationToken.IsCancellationRequested && lobbyPreview != null &&
-            response.TryGetProperty("lobbyPreview", out JsonElement preview) &&
-            preview.ValueKind == JsonValueKind.Array)
-        {
-            lobbyPreview(preview, LobbyEndpoint);
-        }
     }
 
     private void HandleControlEvent(JsonElement element)

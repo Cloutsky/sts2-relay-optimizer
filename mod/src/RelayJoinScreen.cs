@@ -1,4 +1,3 @@
-using System.Text.Json;
 using Godot;
 using HarmonyLib;
 using MegaCrit.Sts2.addons.mega_text;
@@ -125,10 +124,12 @@ internal static class RelayJoinScreen
     {
         if (RelayRunningJoin.IsJoining(screen))
         {
+            RelayLog.Info("当前房间列表已有加入操作，忽略重复点击。");
             return;
         }
         try
         {
+            RelayLog.Info($"点击中转房间：读档={room.SavedSlots.Count > 0}，已开局={room.Started}。");
             ulong? selectedNetId = ResolveJoinNetId(room);
             if (!selectedNetId.HasValue)
             {
@@ -147,17 +148,18 @@ internal static class RelayJoinScreen
                     out RelayRejoinClaim claim)
                     ? claim.RejoinToken
                     : null;
-            RelayClientInitializer initializer = new(
-                room,
-                netId,
-                localName,
-                rejoinToken,
-                lobbyPreview: room.Started ? null : RelayLobbyTools.PrepareJoinPreview(screen, netId));
-            await screen.JoinGameAsync(initializer);
+            RelayClientInitializer initializer = new(room, netId, localName, rejoinToken);
+            Task joining = screen.JoinGameAsync(initializer);
+            _ = RelayModPreview.ObserveAsync(screen, joining, room.Started ? null : initializer.EndpointReady, netId);
+            await joining;
         }
         catch (Exception error)
         {
             RelayLog.Error($"加入中转房间失败：{error}");
+            if (GodotObject.IsInstanceValid(screen) && screen.IsVisibleInTree())
+            {
+                RelayUi.ShowMessage(RelayText.Get("join.failed.title"), RelayText.Get("join.failed.body"));
+            }
         }
     }
 

@@ -2,7 +2,7 @@
 
 ## 当前发布
 
-- Steam 创意工坊 `1.7.0` 的[工作区](workshop-1.7.0/)与 [SHA-256 校验清单](workshop-1.7.0/SHA256SUMS.txt)。
+- Steam 创意工坊 `1.7.1` 的[工作区](workshop-1.7.1/)与 [SHA-256 校验清单](workshop-1.7.1/SHA256SUMS.txt)。
 - 服务器 `1.6.1` 的[压缩包与校验清单](server-v1.6.1/)。
 
 ## 历史归档
