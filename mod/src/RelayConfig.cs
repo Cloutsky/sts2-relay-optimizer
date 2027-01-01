@@ -10,6 +10,8 @@ internal sealed class RelayConfigData
 {
     public bool Enabled { get; set; }
     public bool ReconnectEnabled { get; set; }
+    public bool QuickSlEnabled { get; set; } = true;
+    public bool LargeRooms { get; set; }
     public bool ShowSettlementOrder { get; set; } = true;
     public string ServerHost { get; set; } = string.Empty;
     public int ServerPort { get; set; } = 39000;
@@ -62,6 +64,13 @@ internal static class RelayConfig
                 return _data.ReconnectEnabled;
             }
         }
+    }
+
+    public static bool QuickSlEnabled { get { lock (Sync) return _data.QuickSlEnabled; } }
+
+    public static bool LargeRooms
+    {
+        get { lock (Sync) return _data.LargeRooms; }
     }
 
     public static bool ShowSettlementOrder
@@ -158,6 +167,8 @@ internal static class RelayConfig
         bool enabled,
         bool reconnectEnabled,
         bool showSettlementOrder,
+        bool largeRooms,
+        bool quickSlEnabled,
         string serverHost,
         int serverPort,
         string nickname)
@@ -167,6 +178,8 @@ internal static class RelayConfig
             _data.Enabled = enabled;
             _data.ReconnectEnabled = reconnectEnabled;
             _data.ShowSettlementOrder = showSettlementOrder;
+            _data.LargeRooms = largeRooms;
+            _data.QuickSlEnabled = quickSlEnabled;
             if (TryNormalizeEndpoint(
                     serverHost,
                     Math.Clamp(serverPort, 1, 65535),

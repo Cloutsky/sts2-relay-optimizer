@@ -1,4 +1,5 @@
 using System.Collections;
+using System.Net.WebSockets;
 using System.Reflection;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -15,10 +16,18 @@ using MegaCrit.Sts2.Core.Helpers;
 using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Modding;
+using MegaCrit.Sts2.Core.Multiplayer;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
+using MegaCrit.Sts2.Core.Multiplayer.Game.Lobby;
 using MegaCrit.Sts2.Core.Multiplayer.Serialization;
+using MegaCrit.Sts2.Core.Multiplayer.Messages.Lobby;
 using MegaCrit.Sts2.Core.Nodes;
+using MegaCrit.Sts2.Core.Nodes.CommonUi;
 using MegaCrit.Sts2.Core.Nodes.GodotExtensions;
+using MegaCrit.Sts2.Core.Nodes.Multiplayer;
+using MegaCrit.Sts2.Core.Nodes.Rooms;
+using MegaCrit.Sts2.Core.Nodes.Screens.TreasureRoomRelic;
+using MegaCrit.Sts2.Core.Nodes.TreasureRooms;
 using MegaCrit.Sts2.Core.Nodes.Screens.CharacterSelect;
 using MegaCrit.Sts2.Core.Nodes.Screens.MainMenu;
 using MegaCrit.Sts2.Core.Nodes.Screens.Map;
@@ -34,7 +43,37 @@ public static partial class Driver
     {
         ["state"] = _ => Task.FromResult<object?>(Snapshot()),
         ["host"] = HostAsync,
+        ["pause"] = _ =>
+        {
+            var pause = NRun.Instance!.GlobalUi.TopBar.Pause;
+            pause.GetType().GetMethod("OnRelease", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(pause, null);
+            return Task.FromResult<object?>(null);
+        },
+        ["forgetGuestReturn"] = _ =>
+        {
+            RelayMethod("RelayReturnStore", "ForgetGuest").Invoke(null, [null]);
+            return Task.FromResult<object?>(null);
+        },
+        ["quickSl"] = _ =>
+        {
+            var button = (Control?)NRun.Instance!.FindChild("RelayQuickSl", true, false);
+            if (button == null || !button.IsVisibleInTree() || button.TooltipText != "" ||
+                button.GetParent().GetChild(button.GetIndex() + 1).Name != "SaveAndQuit")
+                throw new InvalidOperationException($"Quick SL unavailable or misplaced: {button?.TooltipText}");
+            button.EmitSignal(NClickableControl.SignalName.Released, button);
+            return Task.FromResult<object?>(null);
+        },
+        ["loadHost"] = LoadHostAsync,
+        ["checkRoster"] = _ => Task.FromResult<object?>(CheckRosterCodec()),
+        ["openChest"] = _ =>
+        {
+            var button = NRun.Instance!.TreasureRoom!.GetNode<NTreasureButton>("%Chest");
+            button.EmitSignal(NClickableControl.SignalName.Released, button);
+            return Task.FromResult<object?>(null);
+        },
         ["join"] = JoinAsync,
+        ["abortDataSocket"] = _ => Task.FromResult(AbortDataSocket()),
+        ["return"] = ReturnToRunAsync,
         ["ready"] = args => Task.FromResult(Ready(args)),
         ["vote"] = args => Task.FromResult(Vote(args)),
         ["console"] = args => Task.FromResult(ConsoleCommand(args)),
@@ -156,6 +195,10 @@ public static partial class Driver
         var combatState = combat.DebugOnlyGetState();
         var menu = NGame.Instance?.MainMenu;
         var lobby = menu?.SubmenuStack.Peek() as NCharacterSelectScreen;
+        var loadScreen = menu?.SubmenuStack.Peek() as NMultiplayerLoadGameScreen;
+        var loaded = loadScreen == null ? null : (LoadRunLobby?)typeof(NMultiplayerLoadGameScreen)
+            .GetField("_runLobby", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(loadScreen);
+        var popup = NModalContainer.Instance?.OpenModal;
         Player? player = state == null ? null : LocalContext.GetMe(state);
         var local = player?.PlayerCombatState;
         var map = NMapScreen.Instance;
@@ -166,11 +209,22 @@ public static partial class Driver
         return new
         {
             menu = menu?.IsNodeReady() == true,
+            generation = state == null ? 0 : System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(state),
+            slCover = NGame.Instance?.HasNode("RelayQuickSlCover"),
+            slEnabled = (NRun.Instance?.FindChild("RelayQuickSl", true, false) as NButton)?.IsEnabled,
+            slTip = (NRun.Instance?.FindChild("RelayQuickSl", true, false) as Control)?.TooltipText,
+            popup = popup?.GetType().Name,
+            popupText = (popup as Node)?.FindChildren("*", "RichTextLabel", owned: false)
+                .OfType<RichTextLabel>().Select(label => label.Text).ToArray(),
             lobby = lobby != null,
+            savedPlayers = loaded?.Run.Players.Select(p => p.NetId.ToString()).ToArray(),
+            loadedPeers = loaded?.PlayerIds.Select(id => id.ToString()).ToArray(),
+            builtInLargeRoom = (lobby?.Lobby.NetService ?? loaded?.NetService) is { } service &&
+                (bool)RelayMethod("RelayLargeRooms", "IsActive").Invoke(null, [service])!,
             lobbyPlayer = lobby?.Lobby.NetService.NetId.ToString(),
             lobbyPlayers = lobby?.Lobby.Players.Select(peer => new
             {
-                id = peer.id.ToString(), character = peer.character?.Id.Entry, ready = peer.isReady
+                id = peer.id.ToString(), slot = peer.slotId, character = peer.character?.Id.Entry, ready = peer.isReady
             }).ToArray(),
             waiting = lobby?.GetNode<Control>("ReadyAndWaitingPanel").IsVisibleInTree() == true,
             relayLobbyTools = lobby?.GetNodeOrNull<Control>("RelayLobbyTools")?.IsVisibleInTree() == true,
@@ -178,6 +232,11 @@ public static partial class Driver
             peers = state == null ? null : Run.RunLobby?.PlayerIds.Select(id => id.ToString()).ToArray(),
             player = player?.NetId.ToString(),
             room = state?.CurrentRoom?.RoomType.ToString(),
+            restSeats = NRestSiteRoom.Instance?.Characters.Count,
+            restOptions = NRestSiteRoom.Instance?.Options.Count,
+            treasureHolders = NRun.Instance?.TreasureRoom?
+                .GetNodeOrNull<NTreasureRoomRelicCollection>("%RelicCollection")?.HoldersInUse
+                .Select(holder => holder.Index).ToArray(),
             location = state?.CurrentMapCoord == null ? null : state.RunLocation.ToString(),
             canVote,
             map = canVote ? MapChoices(state!).Select(point =>
@@ -208,6 +267,51 @@ public static partial class Driver
     private static IEnumerable<MapPoint> MapChoices(RunState state) =>
         state.CurrentMapPoint is { } point ? point.Children : [state.Map.StartingMapPoint];
 
+    // Exercise the actual game serializers without sending synthetic players
+    // into a running lobby or disturbing the live transport's packet buffers.
+    private static int CheckRosterCodec()
+    {
+        var lobby = ((NCharacterSelectScreen)Stack.Peek()!).Lobby;
+        var players = Enumerable.Range(0, 16).Select(index =>
+        {
+            var seat = lobby.Players[0];
+            seat.id = (ulong)(101 + index);
+            seat.slotId = index;
+            return seat;
+        }).ToList();
+        var type = Type.GetType("Sts2RelayOptimizer.RelayLargeRooms, sts2_relay_optimizer", true)!;
+        var packets = (System.Runtime.CompilerServices.ConditionalWeakTable<object, object>)
+            type.GetField("LargePackets", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!;
+        PacketWriter writer = new();
+        PacketReader reader = new();
+        packets.Add(writer, lobby);
+        packets.Add(reader, lobby);
+        try
+        {
+            new ClientLobbyJoinResponseMessage { playersInLobby = players, modifiers = [], ascension = 7 }
+                .Serialize(writer);
+            new LobbyBeginRunMessage { playersInLobby = players, modifiers = [], seed = "CHECK", act1 = "ACT" }
+                .Serialize(writer);
+            reader.Reset(writer.Buffer);
+            var response = reader.Read<ClientLobbyJoinResponseMessage>();
+            var begin = reader.Read<LobbyBeginRunMessage>();
+            foreach (var roster in new[] { response.playersInLobby, begin.playersInLobby })
+            {
+                if (roster == null || !roster.Select(p => (p.id, p.slotId)).SequenceEqual(players.Select(p => (p.id, p.slotId))))
+                    throw new InvalidOperationException("Expanded roster does not preserve all 16 seats.");
+            }
+            if (reader.BitPosition != writer.BitPosition || response.ascension != 7 ||
+                begin.seed != "CHECK" || begin.act1 != "ACT")
+                throw new InvalidOperationException("Expanded lobby packet alignment changed.");
+            return players.Count;
+        }
+        finally
+        {
+            packets.Remove(writer);
+            packets.Remove(reader);
+        }
+    }
+
     private static async Task<object?> HostAsync(JsonElement _)
     {
         var setup = Stack.PushSubmenuType<NMultiplayerHostSubmenu>();
@@ -215,6 +319,19 @@ public static partial class Driver
             setup.GetNode<Control>("%LoadingOverlay"), Stack);
         if (Stack.Peek() is not NCharacterSelectScreen)
             throw new InvalidOperationException("Relay host did not open character selection.");
+        return null;
+    }
+
+    private static async Task<object?> LoadHostAsync(JsonElement _)
+    {
+        var read = SaveManager.Instance.LoadAndCanonicalizeMultiplayerRunSave(1);
+        if (!read.Success || read.SaveData == null)
+            throw new InvalidOperationException($"Cannot load the staged multiplayer save: {read.Status}");
+        var menu = Stack.PushSubmenuType<NMultiplayerSubmenu>();
+        await (Task)typeof(NMultiplayerSubmenu).GetMethod("StartHostAsync",
+            BindingFlags.Instance | BindingFlags.NonPublic, [typeof(SerializableRun)])!.Invoke(menu, [read.SaveData])!;
+        if (Stack.Peek() is not NMultiplayerLoadGameScreen)
+            throw new InvalidOperationException("Relay host did not open the saved game lobby.");
         return null;
     }
 
@@ -250,6 +367,51 @@ public static partial class Driver
         }
     }
 
+    private static object? AbortDataSocket()
+    {
+        if (Run.NetService is not NetClientGameService { IsConnected: true, NetClient: { } transport })
+            throw new InvalidOperationException("An online relay client is required.");
+
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        var runtime = transport.GetType().GetProperty("Runtime", flags)?.GetValue(transport);
+        var data = runtime?.GetType().GetProperty("Data", flags)?.GetValue(runtime);
+        if (data?.GetType().GetField("_socket", flags)?.GetValue(data) is not ClientWebSocket socket)
+            throw new InvalidOperationException("The relay client data socket was not found.");
+
+        socket.Abort();
+        return null;
+    }
+
+    private static async Task<object?> ReturnToRunAsync(JsonElement _)
+    {
+        var container = NModalContainer.Instance ?? throw new InvalidOperationException("Missing modal container.");
+        var tree = container.GetTree();
+        if (container.OpenModal is NErrorPopup error)
+            container.ClearIfOpen(error);
+        await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+        if (container.OpenModal is { } open)
+            throw new InvalidOperationException($"Cannot open Return to Multiplayer while {open.GetType().Name} is open.");
+
+        var screen = Stack.PushSubmenuType<NMultiplayerSubmenu>();
+        await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+        if (container.OpenModal is NMultiplayerWarningPopup warning)
+        {
+            var proceed = warning.GetNode<NVerticalPopup>("VerticalPopup").NoButton;
+            proceed.EmitSignal(NClickableControl.SignalName.Released, proceed);
+            await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+        }
+        var button = screen.GetNode<NClickableControl>("ButtonContainer/RelayReturnButton");
+        if (!button.IsVisibleInTree())
+            throw new InvalidOperationException("Return to Multiplayer is not available.");
+
+        button.EmitSignal(NClickableControl.SignalName.Released, button);
+        await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+        if (container.OpenModal is not NGenericPopup)
+            throw new InvalidOperationException(
+                $"Return to Multiplayer left {container.OpenModal?.GetType().Name ?? "no popup"} open.");
+        return null;
+    }
+
     private static object? Ready(JsonElement args)
     {
         var screen = Stack.Peek() as NCharacterSelectScreen
@@ -270,6 +432,12 @@ public static partial class Driver
         if (args.TryGetProperty("seed", out var seed))
             NGame.Instance!.DebugSeedOverride = seed.GetString();
         SaveManager.Instance.MarkFtueAsComplete("accept_tutorials_ftue");
+        // Fresh profiles can open conflicting tutorial overlays in the first fight.
+        SaveManager.Instance.MarkFtueAsComplete("map_select_ftue");
+        SaveManager.Instance.MarkFtueAsComplete("combat_rules_ftue");
+        SaveManager.Instance.MarkFtueAsComplete("shuffle_ftue");
+        SaveManager.Instance.MarkFtueAsComplete("rest_site_ftue");
+        SaveManager.Instance.MarkFtueAsComplete("obtain_relic_ftue");
         var confirm = screen.GetNode<NClickableControl>("ConfirmButton");
         confirm.EmitSignal(NClickableControl.SignalName.Released, confirm);
         return null;

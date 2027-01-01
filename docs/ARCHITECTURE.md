@@ -23,6 +23,14 @@
 
 ## 房间、席位和连接
 
+普通中转新房沿用 `StartSteamHost(4)`。房主开启 `LargeRooms` 或读入超过四席的存档时，`RelayLargeRooms.ConfigureHost` 申请 16 席。客户端和服务端均将 `maxPlayers` 限制在 2–16 人，含房主。服务端 1.6.1 最多 8 席。房间目录显示中继容量，游戏负载仍由双方通过中继协议 4 透明传输。
+
+内置大房从第一名客机起就使用扩展格式。游戏握手 `PeerVersionInfo.otherMods` 中，`Capability` 声明支持，`Hosting` 标明本次房主实际启用。房主在 `HandshakeSucceeded` 放行前检查客机能力，避免把不支持的客机交给大厅。只有本次房主的写入器和协商成功的客机读取器使用 4 位席号、5 位人数。仅影响 `StartRunLobbyPlayer`、`ClientLobbyJoinResponseMessage` 和 `LobbyBeginRunMessage`。格式变动须同步升级能力标记。篝火和遗物选择沿用原版输入与结算，`RelayLargeRoomLayout` 补足位置。
+
+检测到已加载的 Multiplayer Limit Break 时，不声明内置能力。中转补丁 `SteamHostToRelayPatch` 用 `Priority.Last`，让对方先更新人数和房主设置，避免提前跳过带 `ref` 的前缀。此时扩容与大厅准入由对方协商。原生 Steam 路径不启用内置扩容。
+
+新建房拒绝不兼容玩家时，客机显示提示并走 `AbortJoinAsync`。针对无法主动退席的旧客机，房主发送带 `connectionId` 的 `disconnect_peer`，原有 `reason` 字段填 `relay_large_room_incompatible`。服务端仅对当前数据连接、未开局且非读档的房间回收该席位。重连仍保留原预留逻辑。
+
 1. **创建与加入**。房主数据连接就绪后房间才可加入。加入先分配席位，再挂接连接。服务端先把 `peer_connected` 送往房主数据通道，客机收到 `data_ready` 后才进入原版握手。可选 `joinRequestId` 允许同一次 HTTP 加入在短窗内重试，数据挂接后结束这次重试资格。
 2. **开局**。`WebSocketNetHost.SetHostIsClosed` 更新大厅标志，`StartedStateLoopAsync` 等 `set_started` 确认后才记下已同步状态。游戏数据连接继续服务同一 Run。开局房间只对具备有效重连资格的请求可见。
 3. **离线与结束**。以数据会话实际断开作为离线计时起点。在线静默仍保留席位。意外断开按宽限或重连预留期清理，主动离房按退出处理，房主关房或超时则回收整个房间。当前服务端 `network_state` 发送未暂停，局内恢复暂停由游戏端协调。
@@ -31,6 +39,14 @@
 房主与全部在席客机共同决定中转房间能否恢复，缺少能力字段按关闭处理。改变协议或房间兼容时交叉核对 `RelayBuildInfo`、`WebRelayServer`、`CLIENT_VERSION`、两端消息和 [版本规则](VERSIONING.md)。
 
 房间目录的中转加入由 `RelayRunningJoin.JoinAsync` 按菜单实例管理。退出菜单会取消当前加入，原版连接及大厅握手共用 35 秒期限。界面初始化失败时断开该次连接，成功后由目标大厅继续驱动网络更新。旧会话的异步收尾只有在仍持有活动昵称会话时才重置房间的暂停和重连策略。
+
+## 多人快速 SL
+
+仅中转对局开放。`PeerVersionInfo.otherMods` 携带 `sts2_relay_optimizer_quick_sl-1` 或关闭标记。缺少启用标记时禁止发起。独立可靠帧由 `RelayQuickSl` 在原版解码前消费，包含魔数、操作码、请求 GUID、房主存档开始时间。通过当前网络服务对象和传输层发送者校验来源。新局各机可能独立生成时间，原连接归属以本机时间和对象判断，读档时统一使用房主时间。
+
+房主锁定原成员并读取最近多人存档。客机收到 Prepare 后检查本机开关、原席位和返回凭据，自动回复 Ready。拒绝或超时在 Commit 前取消，清除遮罩并恢复本次暂停的动作。Commit 后只屏蔽旧连接预期的离线处理。房主等原房间关闭后用原版 `StartHostAsync` 读档，禁止创建无关新房。客机仅接受同一房间和存档的 loaded 状态，通过 `RelayRunningJoin.JoinAsync` 加入读档大厅。每个席位必须在新连接上回复本次 Returned 且正常准备，房主最后准备。超时后交还菜单或大厅控制权。
+
+沿用协议 4、原房间返回凭据及原版存档分发，服务器不保存对局内容，无需走结算投票或局内快照重连流程。
 
 ## 准备大厅工具
 

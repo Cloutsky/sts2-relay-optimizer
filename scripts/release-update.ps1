@@ -29,7 +29,9 @@ param(
 
     [int]$ProtocolVersion = 0,
 
-    [string[]]$IncludeFiles = @()
+    [string[]]$IncludeFiles = @(),
+
+    [string[]]$WorkshopNotes = @()
 )
 
 $ErrorActionPreference = 'Stop'
@@ -195,16 +197,35 @@ function Update-BuildInfo {
     Write-Utf8File -Path $Path -Content $text
 }
 
-function Update-WorkshopWorkspace {
+function Get-WorkshopDescriptionBudget {
+    param([string]$Description)
+
+    $limit = 8000
+    $usedBytes = [Text.Encoding]::UTF8.GetByteCount($Description)
+    $bytesToTrim = [Math]::Max(0, $usedBytes - $limit + 1)
+    if ($bytesToTrim -gt 0 -and -not $DryRun) {
+        throw "创意工坊说明已用 $usedBytes/$limit 字节。至少精简 $bytesToTrim 字节才能继续发布。请通知用户并确认精简方案。"
+    }
+    return [pscustomobject]@{
+        UsedBytes = $usedBytes
+        RemainingBytes = $limit - $usedBytes
+        LimitReached = $bytesToTrim -gt 0
+        BytesToTrim = $bytesToTrim
+    }
+}
+
+function Get-WorkshopUpdate {
     param(
         [string]$WorkshopJson,
-        [string]$OldVersion,
         [string]$NewVersion,
-        [string]$ChangeNote
+        [string]$ChangeNote,
+        [string[]]$Notes,
+        [string]$ServerVersion
     )
 
     $workshop = Get-Content -LiteralPath $WorkshopJson -Raw | ConvertFrom-Json
     $description = [string]$workshop.description
+    $description = $description -replace '(https://github\.com/Cloutsky/sts2-relay-optimizer/releases/tag/server-v)\d+\.\d+\.\d+(?=\])', ('${1}' + $ServerVersion)
     $testingNotice = '[h1]本mod还在测试阶段，欢迎提交反馈[/h1]'
     if ($description -notmatch [regex]::Escape($testingNotice)) {
         $description = $testingNotice + $newLine + $description
@@ -220,17 +241,44 @@ function Update-WorkshopWorkspace {
         { param($match) $match.Groups[1].Value + $NewVersion + $match.Groups[2].Value },
         1,
         [TimeSpan]::FromSeconds(2))
-    if ($description -notmatch [regex]::Escape($NewVersion)) {
+    if (-not $description.Contains("[b]版本：$NewVersion[/b]") -or
+        $description -notmatch ('\[b\]Version:\s*' + [regex]::Escape($NewVersion) + '\[/b\]')) {
         throw "Could not update bilingual workshop description version in $WorkshopJson."
     }
-    if ($description -eq [string]$workshop.description -and $OldVersion -ne $NewVersion) {
-        throw "Workshop description did not contain the expected version fields."
-    }
 
-    $workshop.description = $description
+    $items = @($Notes -split '\r?\n' | ForEach-Object {
+        ($_.Trim() -replace '^\d+[.、](?!\d)\s*', '').TrimEnd('。')
+    } | Where-Object { $_ })
+    if ($items.Count -eq 0) {
+        throw 'Workshop notes must contain at least one change.'
+    }
+    $lines = for ($i = 0; $i -lt $items.Count; $i++) {
+        if ($items.Count -eq 1) { $items[$i] } else { "$($i + 1).$($items[$i])" }
+    }
+    $date = [TimeZoneInfo]::ConvertTimeBySystemTimeZoneId([DateTimeOffset]::UtcNow, 'China Standard Time')
+    $stamp = $date.ToString('yy.M.d', [Globalization.CultureInfo]::InvariantCulture)
+    $lf = [string][char]10
+    $entry = "[b]$NewVersion $stamp[/b]" + $lf + ($lines -join $lf)
+    $heading = '[h2]更新记录[/h2]'
+    if (-not $description.Contains($heading)) {
+        $description = $description.TrimEnd() + $lf + $lf + '[hr][/hr]' + $lf + $heading
+    }
+    $boundary = $description.LastIndexOf($heading, [StringComparison]::Ordinal) + $heading.Length
+    $history = $description.Substring($boundary)
+    # A retry may already have written this version. Only replace its own paragraph.
+    $sameVersion = '(?m)^\[b\]' + [regex]::Escape($NewVersion) + ' [\d.-]+\[/b\](?:\r?\n(?!\[b\])[^\r\n]+)*'
+    $history = ($history -replace $sameVersion, '').TrimStart([char[]]"`r`n")
+    $workshop.description = $description.Substring(0, $boundary) + $lf + $lf + $entry
+    if ($history.Length -gt 0) {
+        $workshop.description += $lf + $lf + $history
+    }
     $workshop.changeNote = "$NewVersion $ChangeNote"
-    $json = $workshop | ConvertTo-Json -Depth 20
-    Write-Utf8File -Path $WorkshopJson -Content ($json + $newLine)
+
+    return [pscustomobject]@{
+        Metadata = $workshop
+        Entry = $entry
+        Budget = Get-WorkshopDescriptionBudget -Description $workshop.description
+    }
 }
 
 function Update-SimpleCurrentVersionText {
@@ -477,6 +525,9 @@ function Publish-GitHubServerRelease {
 
 Require-Value -Value $ChangeType -Name 'ChangeType'
 Require-Value -Value $Summary -Name 'Summary'
+if ($WorkshopNotes.Count -eq 0) {
+    $WorkshopNotes = @($Summary)
+}
 $Summary = ($Summary -replace '\s+', ' ').Trim()
 
 $manifestPath = Join-Path $projectRoot 'sts2_relay_optimizer.json'
@@ -529,6 +580,7 @@ if ($WorkshopMetadataOnly) {
     $metadataPlan = [pscustomobject]@{
         Action = 'Republish workshop metadata'
         Version = $releaseVersion
+        WorkshopDescription = Get-WorkshopDescriptionBudget -Description $description
         Summary = $Summary
         Steam = 'upload'
         Archive = $archiveRoot
@@ -704,9 +756,12 @@ if ($modChanged) { $channels += 'Steam 创意工坊' }
 if ($serverChanged -and -not $SkipGitHubRelease) { $channels += "GitHub Release server-v$newServerVersion" }
 if ($channels.Count -eq 0) { $channels += '仅本地归档' }
 
-$generatedFiles = @('CHANGELOG.md', 'README.md', 'docs/VERSIONING.md')
+$generatedFiles = @('CHANGELOG.md', 'README.md', 'docs/VERSIONING.md', 'releases/README.md')
 $archiveDirectories = @()
+$workshopUpdate = $null
 if ($modChanged) {
+    $workshopUpdate = Get-WorkshopUpdate -WorkshopJson $workshopJson -NewVersion $newClientVersion `
+        -ChangeNote $Summary -Notes $WorkshopNotes -ServerVersion $newServerVersion
     $generatedFiles += @('VERSION', 'sts2_relay_optimizer.json')
     $archiveDirectories += "releases/workshop-$newClientVersion"
     if ($ClientCompatibilityChanged) { $generatedFiles += 'CLIENT_VERSION' }
@@ -737,6 +792,8 @@ $plan = [pscustomobject]@{
     ExcludedChanges = @($pendingFiles | Where-Object { $_ -cnotin $releaseFiles })
     ModChanged = $modChanged
     ClientVersion = "$oldClientVersion -> $newClientVersion"
+    WorkshopEntry = $workshopUpdate.Entry
+    WorkshopDescription = $workshopUpdate.Budget
     ServerChanged = $serverChanged
     ServerVersion = "$oldServerVersion -> $newServerVersion"
     Steam = if ($modChanged) { if ($SkipSteamUpload) { 'workshop content only' } else { 'workshop upload' } } else { 'skipped' }
@@ -794,11 +851,8 @@ if ($modChanged) {
             -ClientVersion (Get-Content -LiteralPath (Join-Path $projectRoot 'CLIENT_VERSION') -Raw).Trim() `
             -NewProtocolVersion $ProtocolVersion
     }
-    Update-WorkshopWorkspace `
-        -WorkshopJson $workshopJson `
-        -OldVersion $oldClientVersion `
-        -NewVersion $newClientVersion `
-        -ChangeNote $Summary
+    $json = $workshopUpdate.Metadata | ConvertTo-Json -Depth 20
+    Write-Utf8File -Path $workshopJson -Content ($json + $newLine)
 }
 if ($serverChanged -or -not (Test-Path -LiteralPath $serverVersionPath)) {
     Set-ExactVersion -Path $serverVersionPath -Version $newServerVersion
@@ -870,6 +924,16 @@ if ($serverChanged) {
         -Path (Join-Path $projectRoot 'docs\VERSIONING.md') `
         -Pattern '(\| 中转服务器 \| `)[^`]+(` \|) [^|]+\|' `
         -Replacement ('${1}' + $newServerVersion + '${2} GitHub 公开发布版 |')
+}
+
+$assetIndex = Join-Path $projectRoot 'releases/README.md'
+if ($modChanged) {
+    Update-SimpleCurrentVersionText $assetIndex '(?m)^- Steam 创意工坊 `[^\r\n]+' (
+        "- Steam 创意工坊 ``$newClientVersion`` 的[工作区](workshop-$newClientVersion/)与 [SHA-256 校验清单](workshop-$newClientVersion/SHA256SUMS.txt)。")
+}
+if ($serverChanged) {
+    Update-SimpleCurrentVersionText $assetIndex '(?m)^- 服务器 `[^\r\n]+' (
+        "- 服务器 ``$newServerVersion`` 的[压缩包与校验清单](server-v$newServerVersion/)。")
 }
 
 Write-Output "Preparing release: client $oldClientVersion -> $newClientVersion; server $oldServerVersion -> $newServerVersion"

@@ -9,6 +9,7 @@ public static class Entry
     public static void Init()
     {
         RelayConfig.Load();
+        RelayLargeRooms.Install();
         Harmony harmony = new("codex.sts2_relay_optimizer");
         harmony.PatchAll(typeof(Entry).Assembly);
         RelayLog.Info(

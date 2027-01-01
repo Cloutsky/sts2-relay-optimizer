@@ -207,7 +207,10 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
     private string _roomId = string.Empty;
     private string _hostToken = string.Empty;
     private string _returnHostKey = string.Empty;
-    private Task? _registerReturnRun;
+    private Task<bool>? _registerReturnRun;
+    private readonly TaskCompletionSource _closeCompleted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    internal Task CloseCompleted => _closeCompleted.Task;
+    internal bool ReturnRegistered => _registerReturnRun is { IsCompletedSuccessfully: true, Result: true };
     private Task? _finishReturnRun;
     private Task? _stateTask;
     private int _disposed;
@@ -305,6 +308,7 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
         long? saveStart = RelaySaveSlots.PendingStartTime;
         IReadOnlyList<RelaySavedSlot> savedSlots =
             await RelaySaveSlots.ConsumePendingResolvedAsync(_cts.Token);
+        maxPlayers = RelayLargeRooms.ConfigureHost(_netService, maxPlayers, savedSlots.Count);
         JsonObject create = new()
         {
             ["action"] = "create_room",
@@ -314,7 +318,7 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
             ["roomName"] = RelayText.Get("room.name", _nickname),
             ["nickname"] = _nickname,
             ["netId"] = "1",
-            ["maxPlayers"] = Math.Clamp(maxPlayers, 2, 8),
+            ["maxPlayers"] = Math.Clamp(maxPlayers, 2, RelayLargeRooms.Capacity),
             ["modVersion"] = RelayBuildInfo.ModVersion,
             ["featureVersion"] = RelayBuildInfo.FeatureVersion,
             ["reconnectEnabled"] = RelayConfig.ReconnectEnabled,
@@ -347,7 +351,7 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
             response = await RelayApi.PostControlAsync(_serverHost, _serverPort, create, _cts.Token);
             RelayApi.EnsureOk(response);
         }
-        catch (RelayServerRejectedException error) when (previous != null && error.Code == "return_missing")
+        catch (RelayServerRejectedException error) when (previous != null && error.Code == "return_missing" && !RelayQuickSl.Returning)
         {
             create.Remove("returnRoomId");
             create.Remove("returnHostKey");
@@ -456,11 +460,11 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
         await RelayReturnStore.FlushFinishedAsync();
     }
 
-    private async Task SendReturnHostActionAsync(string action, JsonObject request)
+    private async Task<bool> SendReturnHostActionAsync(string action, JsonObject request)
     {
         if (_returnHostKey.Length == 0)
         {
-            return;
+            return false;
         }
         request["action"] = action;
         request["roomId"] = _roomId;
@@ -473,18 +477,19 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
                 JsonElement response = await RelayApi.PostControlAsync(
                     _serverHost, _serverPort, request, timeout.Token);
                 RelayApi.EnsureOk(response);
-                return;
+                return true;
             }
             catch (RelayServerRejectedException error)
             {
                 RelayLog.Warn($"更新返回房间状态失败 ({action}): {error.Code}");
-                return;
+                return false;
             }
             catch (Exception error)
             {
                 RelayLog.Warn($"更新返回房间状态失败 ({action}): {error.GetType().Name}");
             }
         }
+        return false;
     }
 
     private void HandleControlEvent(JsonElement element)
@@ -636,6 +641,18 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
         {
             return;
         }
+        try
+        {
+            await DisposeHostAsync();
+        }
+        finally
+        {
+            _closeCompleted.TrySetResult();
+        }
+    }
+
+    private async Task DisposeHostAsync()
+    {
         if (_finishReturnRun != null)
         {
             await _finishReturnRun;

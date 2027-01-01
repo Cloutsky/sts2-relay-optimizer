@@ -289,7 +289,7 @@ internal static class RelayReturnMenu
         }
     }
 
-    private static Task<JsonElement> QueryAsync(
+    internal static Task<JsonElement> QueryAsync(
         RelayGuestReturn record, string? ticket, CancellationToken token) =>
         RelayApi.PostControlAsync(record.Host, record.Port, new JsonObject
         {

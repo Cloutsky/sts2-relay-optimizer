@@ -726,6 +726,7 @@ internal sealed partial class WebRelayServer
                 expectedConnection = parsedConnection;
             }
             DataSession? target;
+            ClientState? rejected = null;
             lock (_gate)
             {
                 if (!_roomsById.TryGetValue(room.RoomId, out Room? currentRoom) ||
@@ -734,12 +735,25 @@ internal sealed partial class WebRelayServer
                 {
                     return;
                 }
-                target = room.Clients.FirstOrDefault(candidate =>
-                    candidate.NetId == netId)?.Data;
+                ClientState? peer = room.Clients.FirstOrDefault(candidate => candidate.NetId == netId);
+                target = peer?.Data;
                 if (expectedConnection.HasValue && target?.ConnectionId != expectedConnection)
                 {
                     return;
                 }
+                // An older client cannot identify this first-join refusal and would
+                // otherwise reserve a seat. Never revoke a running or saved slot.
+                if (expectedConnection.HasValue && peer != null && !room.Started && room.SavedSlots.Count == 0 &&
+                    root.TryGetProperty("reason", out JsonElement reason) &&
+                    reason.ValueKind == JsonValueKind.String && reason.GetString() == "relay_large_room_incompatible")
+                {
+                    rejected = peer;
+                    RemoveClientLocked(room, peer);
+                }
+            }
+            if (rejected != null)
+            {
+                NotifyClientLeft(room, rejected);
             }
             if (target != null)
             {
@@ -957,7 +971,7 @@ internal sealed partial class WebRelayServer
                 ReturnAvailabilitySupported = ReadBool(request, "returnAvailability"),
                 RoomName = SanitizeName(ReadString(request, "roomName")),
                 HostName = nickname,
-                MaxPlayers = Math.Clamp(ReadInt(request, "maxPlayers", 4), 2, 8),
+                MaxPlayers = Math.Clamp(ReadInt(request, "maxPlayers", 4), 2, 16),
                 ModVersion = ReadString(request, "modVersion"),
                 FeatureVersion = ReadString(request, "featureVersion"),
                 RematchLobby = rematch,
@@ -1289,18 +1303,8 @@ internal sealed partial class WebRelayServer
                 }
                 room = candidate;
                 leaving = client;
-                candidate.Clients.Remove(client);
-                if (client.Control != null)
-                {
-                    _controls.Remove(client.Control.Token);
-                }
-                if (client.Data != null)
-                {
-                    _dataSessions.Remove(client.Data.Token);
-                    leavingData = client.Data;
-                    client.Data = null;
-                }
-                _ = QueueHostPeerEventLocked(candidate, "peer_disconnected", client, CancellationToken.None);
+                leavingData = client.Data;
+                RemoveClientLocked(candidate, client);
                 break;
             }
         }
@@ -1310,17 +1314,33 @@ internal sealed partial class WebRelayServer
             {
                 _ = leavingData.DisposeAsync();
             }
-            _ = SendEventAsync(room, new JsonObject
-            {
-                ["event"] = "client_left",
-                ["netId"] = leaving.NetId.ToString(),
-                ["name"] = leaving.Name
-            }, CancellationToken.None);
-            _ = SendReconnectStateAsync(
-                room,
-                CancellationToken.None);
+            NotifyClientLeft(room, leaving);
         }
         return new JsonObject { ["ok"] = true, ["action"] = "leave_room" };
+    }
+
+    private void RemoveClientLocked(Room room, ClientState client)
+    {
+        room.Clients.Remove(client);
+        if (client.Control != null)
+            _controls.Remove(client.Control.Token);
+        if (client.Data != null)
+        {
+            _dataSessions.Remove(client.Data.Token);
+            client.Data = null;
+        }
+        _ = QueueHostPeerEventLocked(room, "peer_disconnected", client, CancellationToken.None);
+    }
+
+    private void NotifyClientLeft(Room room, ClientState leaving)
+    {
+        _ = SendEventAsync(room, new JsonObject
+        {
+            ["event"] = "client_left",
+            ["netId"] = leaving.NetId.ToString(),
+            ["name"] = leaving.Name
+        }, CancellationToken.None);
+        _ = SendReconnectStateAsync(room, CancellationToken.None);
     }
 
     private async Task<JsonObject> CloseRoomAsync(JsonObject request)

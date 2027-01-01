@@ -31,6 +31,6 @@ if ($Suite -in 'Server', 'All') {
     dotnet build (Join-Path $root 'server/Sts2RelayServer.csproj') -c Release
     if ($LASTEXITCODE -ne 0) { throw 'Server build failed.' }
 
-    & (Join-Path $PSScriptRoot 'RelaySmoke.ps1') -Port $Port -CheckDataSessionCleanup -LogDirectory $LogDirectory
+    & (Join-Path $PSScriptRoot 'RelaySmoke.ps1') -Port $Port -StressPlayers 16 -CheckDataSessionCleanup -LogDirectory $LogDirectory
     & (Join-Path $PSScriptRoot 'RelayReturnSmoke.ps1') -Port $Port
 }

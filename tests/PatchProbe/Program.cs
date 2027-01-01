@@ -41,6 +41,8 @@ try
         types: new[] { typeof(Assembly) },
         modifiers: null)!;
 
+    Type largeRooms = mod.GetType("Sts2RelayOptimizer.RelayLargeRooms", throwOnError: true)!;
+    largeRooms.GetMethod("Install", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, null);
     patchAll.Invoke(harmony, new object[] { mod });
 
     Type harmonyLib = harmonyAssembly.GetType("HarmonyLib.Harmony", throwOnError: true)!;
@@ -50,6 +52,9 @@ try
     MethodBase[] patchedMethods = ((System.Collections.IEnumerable)getAllPatchedMethods.Invoke(null, null)!)
         .Cast<MethodBase>()
         .ToArray();
+    bool largeLobbyPatched = new[] { "StartRunLobbyPlayer", "ClientLobbyJoinResponseMessage", "LobbyBeginRunMessage" }
+        .All(type => new[] { "Serialize", "Deserialize" }.All(name =>
+            patchedMethods.Any(method => method.DeclaringType?.Name == type && method.Name == name)));
     Type playerCmdType = game.GetType(
         "MegaCrit.Sts2.Core.Commands.PlayerCmd",
         throwOnError: true)!;
@@ -2330,6 +2335,7 @@ try
         $"recovery-runtime-schema={recoveryRuntimeSchema}; " +
         $"save-identity-patched={saveIdentityPatched}; " +
         $"save-identity-schema={saveIdentitySchema}; " +
+        $"large-room-codec={largeLobbyPatched}; " +
         $"non-gameplay-classification={nonGameplayClassificationPatched}; " +
         $"non-steam-relay-host={nonSteamHostPlatformPatched && nonSteamHostSelection}; " +
         $"name-directory={nameDirectoryHealthy}; " +
@@ -2402,6 +2408,7 @@ try
         recoveryRuntimeSchema &&
         saveIdentityPatched &&
         saveIdentitySchema &&
+        largeLobbyPatched &&
         nonGameplayClassificationPatched &&
         nonSteamHostPlatformPatched &&
         nonSteamHostSelection &&

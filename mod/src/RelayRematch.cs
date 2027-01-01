@@ -40,7 +40,7 @@ internal sealed class RelayRematch
     [HarmonyPatch(typeof(NMainMenu), "CheckCommandLineArgs")]
     private static class MenuArgumentsPatch
     {
-        private static bool Prefix() => !ReturningToMenu.Value;
+        private static bool Prefix() => !ReturningToMenu.Value && !RelayQuickSl.Returning;
     }
 
     [HarmonyPatch(typeof(NGameOverScreen), nameof(NGameOverScreen._Ready))]

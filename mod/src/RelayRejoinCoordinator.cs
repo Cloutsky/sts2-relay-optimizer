@@ -119,6 +119,12 @@ internal static class RelayRejoinCoordinator
     public static RelayRunResumeSubscription PrepareClient(INetGameService netService) =>
         new(netService);
 
+    internal static bool RecoveryInFlight
+    {
+        // PeerRecoveryRequests also retains completed requests until the next connection.
+        get { lock (Sync) return HostRecoveries.Count != 0 || DeferredRejoins.Count != 0; }
+    }
+
     public static bool TryRegisterHostRecoveryRequest(ulong peerId)
     {
         lock (Sync)

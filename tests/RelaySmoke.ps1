@@ -3,6 +3,7 @@ param(
     [ValidateRange(1, 65535)]
     [int]$Port = 39231,
     [string]$ServerExecutable = '',
+    [ValidateSet(4, 16)][int]$StressPlayers = 4,
     [switch]$SkipIdleRetentionTest,
     [switch]$SkipSlowPeerIsolationTest,
     [switch]$CheckDataSessionCleanup,
@@ -1310,10 +1311,10 @@ try {
     $multiRoom = Invoke-Control @{
         action = 'create_room'
         protocol = 4
-        roomName = 'Four Player Stress'
+        roomName = "$StressPlayers Player Stress"
         nickname = 'Stress Host'
         netId = '1'
-        maxPlayers = 4
+        maxPlayers = $StressPlayers
         modVersion = '1.4.0'
         reconnectEnabled = $true
     }
@@ -1336,7 +1337,7 @@ try {
     }
 
     $multiJoins = @()
-    for ($i = 1; $i -le 3; $i++) {
+    for ($i = 1; $i -lt $StressPlayers; $i++) {
         $join = Invoke-Control @{
             action = 'join_room'
             protocol = 4
@@ -1347,7 +1348,7 @@ try {
             reconnectEnabled = $true
         }
         if (-not $join.ok) {
-            throw "Four-player join $i failed: $($join.error)"
+            throw "Multi-player join $i failed: $($join.error)"
         }
         $multiJoins += $join
         $socket = [Net.WebSockets.ClientWebSocket]::new()
@@ -1357,16 +1358,30 @@ try {
         $multiClients += $socket
         $ready = Receive-Text $socket $buffer
         if ($ready.Text -notmatch '"event"\s*:\s*"data_ready"') {
-            throw "Four-player client $i did not receive data_ready: $($ready.Text)"
+            throw "Multi-player client $i did not receive data_ready: $($ready.Text)"
         }
         $peer = Receive-Text $multiHostData $buffer
         if ($peer.Text -notmatch '"event"\s*:\s*"peer_connected"') {
-            throw "Four-player host missed peer_connected for client ${i}: $($peer.Text)"
+            throw "Multi-player host missed peer_connected for client ${i}: $($peer.Text)"
         }
     }
 
+    $fullList = Invoke-Control @{ action = 'list_rooms'; protocol = 4 }
+    $full = @($fullList.rooms | Where-Object roomId -eq $multiRoom.roomId)
+    if ($full.Count -ne 1 -or $full[0].maxPlayers -ne $StressPlayers -or
+        $full[0].playerCount -ne $StressPlayers -or $full[0].joinable) {
+        throw "Incorrect directory entry for a full $StressPlayers-player room."
+    }
+    $overflow = Invoke-Control @{
+        action = 'join_room'; protocol = 4; roomId = $multiRoom.roomId
+        nickname = 'Extra'; netId = '760000000000000099'; modVersion = '1.4.0'
+    }
+    if ($overflow.ok -or $overflow.errorCode -ne 'room_full') {
+        throw "Full $StressPlayers-player room did not refuse an extra player."
+    }
+
     $segment = [ArraySegment[byte]]::new($buffer)
-    for ($i = 0; $i -lt 3; $i++) {
+    for ($i = 0; $i -lt $multiClients.Count; $i++) {
         $targetId = [uint64](760000000000000000 + $i + 1)
         $frame = [byte[]]::new(13 + 1)
         Write-BeUInt64 $frame 0 $targetId
@@ -1384,12 +1399,12 @@ try {
         if ($result.MessageType -ne [Net.WebSockets.WebSocketMessageType]::Binary -or
             (Read-BeUInt64 $buffer 0) -ne 1 -or
             $buffer[13] -ne ($i + 1)) {
-            throw "Four-player host-to-client frame $i was not relayed correctly."
+            throw "Multi-player host-to-client frame $i was not relayed correctly."
         }
     }
 
     $sendTasks = @()
-    for ($i = 0; $i -lt 3; $i++) {
+    for ($i = 0; $i -lt $multiClients.Count; $i++) {
         $frame = [byte[]]::new(5 + 1)
         $frame[0] = 2
         Write-BeInt32 $frame 1 0
@@ -1402,20 +1417,20 @@ try {
     }
     [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]$sendTasks)
     $seenSenders = @{}
-    for ($i = 0; $i -lt 3; $i++) {
+    for ($i = 0; $i -lt $multiClients.Count; $i++) {
         $result = $multiHostData.ReceiveAsync(
             $segment,
             $socketToken).GetAwaiter().GetResult()
         if ($result.MessageType -ne [Net.WebSockets.WebSocketMessageType]::Binary) {
-            throw 'Four-player client-to-host burst contained a non-binary frame.'
+            throw 'Multi-player client-to-host burst contained a non-binary frame.'
         }
         $sender = Read-BeUInt64 $buffer 0
         $seenSenders[$sender] = $true
     }
-    for ($i = 1; $i -le 3; $i++) {
+    for ($i = 1; $i -lt $StressPlayers; $i++) {
         $sender = [uint64](760000000000000000 + $i)
         if (-not $seenSenders.ContainsKey($sender)) {
-            throw "Four-player host did not receive the frame from client $i."
+            throw "Multi-player host did not receive the frame from client $i."
         }
     }
 
@@ -1430,14 +1445,14 @@ try {
         reconnectEnabled = $true
     }
     if (-not $rejoinJoin.ok) {
-        throw "Four-player replacement rejoin failed: $($rejoinJoin.error)"
+        throw "Multi-player replacement rejoin failed: $($rejoinJoin.error)"
     }
     $multiReplacement = [Net.WebSockets.ClientWebSocket]::new()
     $null = $multiReplacement.ConnectAsync(
         [Uri]"ws://127.0.0.1:$Port/ws/data?token=$($rejoinJoin.controlToken)",
         $socketToken).GetAwaiter().GetResult()
     $null = Receive-Text $multiReplacement $buffer
-    $null = Receive-Text $multiHostData $buffer
+    $replacementPeer = (Receive-Text $multiHostData $buffer).Text | ConvertFrom-Json
     if ($multiClients[1].State -eq [Net.WebSockets.WebSocketState]::Open) {
         $null = $multiClients[1].CloseOutputAsync(
             [Net.WebSockets.WebSocketCloseStatus]::NormalClosure,
@@ -1458,7 +1473,21 @@ try {
         $socketToken).GetAwaiter().GetResult()
     if ($result.MessageType -ne [Net.WebSockets.WebSocketMessageType]::Binary -or
         $buffer[$result.Count - 1] -ne 99) {
-        throw 'Replacement four-player session was lost or reordered after restoring.'
+        throw 'Replacement multi-player session was lost or reordered after restoring.'
+    }
+
+    # Simulate an older client that cannot send leave_room on a codec refusal.
+    $refusal = [Text.Encoding]::UTF8.GetBytes((@{
+        event = 'disconnect_peer'; netId = '760000000000000002'
+        connectionId = $replacementPeer.connectionId; reason = 'relay_large_room_incompatible'
+    } | ConvertTo-Json -Compress))
+    $null = $multiHostData.SendAsync([ArraySegment[byte]]::new($refusal),
+        [Net.WebSockets.WebSocketMessageType]::Text, $true, $socketToken).GetAwaiter().GetResult()
+    $null = Receive-UntilEvent $multiHostData $buffer 'peer_disconnected' 3000
+    $afterRefusal = (Invoke-Control @{ action = 'list_rooms'; protocol = 4 }).rooms |
+        Where-Object roomId -eq $multiRoom.roomId
+    if (-not $afterRefusal.joinable -or $afterRefusal.playerCount -ne ($StressPlayers - 1)) {
+        throw 'Refused lobby peer retained a seat.'
     }
 
     $multiClosed = Invoke-Control @{
@@ -1466,7 +1495,7 @@ try {
         hostToken = $multiRoom.hostToken
     }
     if (-not $multiClosed.ok) {
-        throw "Four-player room close failed: $($multiClosed.error)"
+        throw "Multi-player room close failed: $($multiClosed.error)"
     }
 
     $reminderRoom = Invoke-Control @{
@@ -1629,7 +1658,7 @@ try {
         throw "Lobby reminder room close failed: $($reminderClosed.error)"
     }
 
-    $passMessage = 'PASS: protocol-4 enforcement, request-size limits, HTTP control, idempotent join and rejoin, duplicate NetId rejection, room-level reconnect negotiation, room discovery, saved slots, private rejoin credential rotation, four-player concurrent relay, host/client lobby mod lists and reminders, stale-session isolation, connection-scoped disconnect'
+    $passMessage = 'PASS: protocol-4 enforcement, request-size limits, HTTP control, idempotent join and rejoin, duplicate NetId rejection, room-level reconnect negotiation, room discovery, saved slots, private rejoin credential rotation, multi-player concurrent relay and full-room refusal, host/client lobby mod lists and reminders, stale-session isolation, connection-scoped disconnect'
     if (-not $SkipIdleRetentionTest) {
         $passMessage += ', connected-idle retention'
     }

@@ -16,7 +16,7 @@ pwsh -File tests/Verify.ps1 -Suite All -Port 39231 -LogDirectory test-results/sm
 
 | 套件 | 覆盖范围 |
 | --- | --- |
-| `Server`（默认） | 编译服务端并启动回环服务器。Smoke 验证协议、房间与席位、私有目录和换票、控制换代、数据转发、四人并发、慢端隔离、静默保留、到期清理和发送任务清理。 |
+| `Server`（默认） | 编译服务端并启动回环服务器。Smoke 验证协议、房间与席位、私有目录和换票、控制换代、数据转发、16 人并发与第 17 人拒绝、慢端隔离、静默保留、到期清理和发送任务清理。 |
 | `Client` | 编译模组并运行 Patch Probe。加载实际游戏程序集并检查 Harmony、私有字段、纯逻辑和部分适配器契约。输出的程序集版本可能与游戏发行版本不同。 |
 | `All` | 两套均执行。适合控制/数据格式或客户端与服务器交接变化。 |
 
@@ -48,30 +48,54 @@ dotnet run --project tests/PatchProbe/PatchProbe.csproj -c Release -- <游戏数
 pwsh -File tests/RelaySmoke.ps1 -Port 39231 -ServerExecutable <服务器exe> -CheckDataSessionCleanup -LogDirectory test-results/smoke-package
 ```
 
-省略 `-ServerExecutable` 时，优先使用现有的 Release DLL，其次使用 `dist/` 下的 Windows 可执行文件。修改过源码时使用 `Verify.ps1` 重建。单独排障可跳过空闲保留或慢端用例，报告时注明跳过项。若预期消息迟迟未到，常规 WebSocket 操作共享默认 180 秒测试期限，可用 `-WebSocketTimeoutSeconds` 调整；特定时序断言使用各自更短的等待。
+省略 `-ServerExecutable` 时，优先使用现有的 Release DLL，其次使用 `dist/` 下的 Windows 可执行文件。修改过源码时使用 `Verify.ps1` 重建。直接执行 `RelaySmoke.ps1` 默认保留四人并发，传 `-StressPlayers 16` 可验证扩容。单独排障可跳过空闲保留或慢端用例，报告时注明跳过项。若预期消息迟迟未到，常规 WebSocket 操作共享默认 180 秒测试期限，可用 `-WebSocketTimeoutSeconds` 调整；特定时序断言使用各自更短的等待。
 
-### 4.3 自动化双实例联机回归
+### 4.3 自动化联机回归
 
 用 PowerShell 7.4 或更高版本在仓库根目录运行，并选择与改动对应的 `-Scenario`。全局技能 `$sts2-relay-rejoin-test` 使用同一入口。
 
 ```powershell
 pwsh -File tests/Invoke-RejoinTest.ps1 -Scenario Lobby -ShowWindows -HoldSeconds 30
 pwsh -File tests/Invoke-RejoinTest.ps1 -Scenario LobbyReady
+pwsh -File tests/Invoke-RejoinTest.ps1 -Scenario QuickSl -TimeoutSeconds 60
+pwsh -File tests/Invoke-RejoinTest.ps1 -Scenario QuickSlDisabled -TimeoutSeconds 60
+pwsh -File tests/Invoke-RejoinTest.ps1 -Scenario RejoinQuickSl -TimeoutSeconds 60
+pwsh -File tests/Invoke-RejoinTest.ps1 -Scenario LargeRoomQuickSl -LargeRoomPlayers 5 -TimeoutSeconds 90
 pwsh -File tests/Invoke-RejoinTest.ps1 -Scenario Card -Card BODY_SLAM
 pwsh -File tests/Invoke-RejoinTest.ps1 -Scenario ForcedEndTurn -Card VOID_FORM
+pwsh -File tests/Invoke-RejoinTest.ps1 -Scenario FourPlayerRejoin -NormalSpeed
+pwsh -File tests/Invoke-RejoinTest.ps1 -Scenario FourPlayerReturn -NormalSpeed
+
+pwsh -File tests/Invoke-RejoinTest.ps1 -Scenario LargeRoomRejoin -TimeoutSeconds 90
+pwsh -File tests/Invoke-RejoinTest.ps1 -Scenario LargeRoomRejoin -LargeRoomPlayers 8 -TimeoutSeconds 120
+pwsh -File tests/Invoke-RejoinTest.ps1 -Scenario LargeRoomLoad -TimeoutSeconds 90
+
+# 在 pwsh 中传入两个已安装模组的目录，按实际 Steam 库调整。
+$workshop = 'E:\SteamLibrary\steamapps\workshop\content\2868840'
+& ./tests/Invoke-RejoinTest.ps1 -Scenario LimitBreakRejoin -TimeoutSeconds 90 -ExtraMod @("$workshop\3747602295", "$workshop\3747606832")
+& ./tests/Invoke-RejoinTest.ps1 -Scenario LargeRoomMismatch -TimeoutSeconds 90 -ExtraMod @("$workshop\3747602295", "$workshop\3747606832")
 ```
 
 | 场景 | 验证范围 |
 | --- | --- |
 | `Lobby` | 建房并让两端停在同一个组队选角界面。用 `-ShowWindows -HoldSeconds 30` 留出窗口检查时间。 |
+| `QuickSl` / `RejoinQuickSl` / `LargeRoomQuickSl` | 房主从暂停菜单触发两次回溯，第一次从第二回合返回第一回合。核对客机没有按钮，玩家、位置、手牌、遮罩、弹窗与继续出牌的校验。第二个场景先完成真实断线重连，第三个场景启用大房且关闭断线重连。 |
+| `QuickSlCancel` | 清除隔离测试客机的返回凭据，检查回溯取消后双方仍在原对局、动作恢复且遮罩已移除。 |
+| `QuickSlDisabled` | 客机关闭选项，确认房主按钮禁用并显示原因。 |
 | `LobbyReady` | 通过客机的原版按钮触发准备和取消准备，核对等待面板与两端玩家状态，停在选角。 |
 | `Card -Card <ID>` | 开局后通过原版网络控制台的 `card` 命令把指定牌加入手牌，验证两端看到新增卡牌，按新增的卡牌编号打出并比较实际 Checksum。 |
 | `ForcedEndTurn [-Card VOID_FORM]` | 通过相同控制台链路打出强制结束回合的牌，确认客机结束回合且两端都不能撤销。房主结束后，检查双方进入同一下一回合。 |
 | `PrivateRejoin` | 在真实战斗中断开客机并从私有入口恢复，到两端对齐坐标、回合、手牌与恢复校验为止。 |
 | `FirstCard` | 私有重连后打出一张已恢复的手牌并核对双方动作与 Checksum。可以用 `-Card <ID>` 指定已有手牌。 |
 | `EndTurn` | 私有重连后由两端按原版结束回合，核对下一回合。 |
+| `FourPlayerRejoin` | 四人局第二回合强制终止并重启一名客机。其余三人保持连接并比较出牌校验值。掉线者从私有入口回到原席位，四端核对其首张牌的校验值并进入同一下一回合。 |
+| `LargeRoomRejoin` | 只有房主开启内置大房。用独立缓冲区往返验证 16 席的入房回复和开局消息。实机核对目录容量、所有端的席号、开局、最后一席重启重连、出牌校验和下一回合。随后用游戏控制台跳转至篝火和宝箱，核对各端人物、休息选项和遗物槽位。 |
+| `LargeRoomLoad` | 两端关闭扩容开关，先开普通双人局。仅在本次测试资料中为存档补入 14 个离线席位，将真实客机放在第 16 席。重启后验证读档自动申请 16 席、客机按身份加入、两端完整名单与顺序一致。此用例只验证读档大厅，16 个进程同时开局需另跑 `LargeRoomRejoin -LargeRoomPlayers 16`。 |
+| `LargeRoomMismatch` | 两端都安装原模组和 RitsuLib，仅房主停用原模组。确认客机看到冲突说明，房主大厅及中继目录都只剩一席且仍可加入。 |
+| `LimitBreakRejoin` | 全员安装 RitsuLib 和 Multiplayer Limit Break，房主仍配置内置开关。核对内置格式未启用、目录 16 席、最后一席重连、出牌和下一回合。 |
+| `FourPlayerReturn` | 在同一四人场景中直接断开客机的数据套接字。在原进程回到菜单后，从「返回多人游戏」恢复，执行同样的出牌和回合断言。 |
 
-脚本构建当前工作树并启动两个无 Steam 的游戏实例。临时游戏目录使用游戏所在卷的硬链接，两端使用独立资料。默认无渲染并使用游戏内快速模式。渲染检查加 `-ShowWindows`，原速时序用例加 `-NormalSpeed`，指定安装用 `-GameRoot`，给两端追加测试模组用 `-ExtraMod <模组目录>`。
+脚本构建当前工作树，启动本机中转服务和独立资料的无 Steam 游戏实例。常规场景用两个实例，四人场景用四个，扩容重连场景默认用五个，`-LargeRoomPlayers` 可设为 5–16。实际启动同等数量的游戏进程，按本机资源选择。默认在游戏所在卷创建临时硬链接。若只能写仓库，可加 `-CopyGameFiles` 将游戏文件临时复制到本次测试目录。测试资料在准备时标记地图、战斗和洗牌教学已完成，避免无输入时教学弹窗阻塞战斗。默认无渲染并使用游戏内快速模式。渲染检查加 `-ShowWindows`，原速时序用例加 `-NormalSpeed`，指定安装用 `-GameRoot`，给各实例追加测试模组用 `-ExtraMod <模组目录>`。
 
 终端输出一条 JSON，失败返回非零退出码。使用其中的 `logs` 找到 `result.json`、`last-state.json` 及每个进程的日志。脚本随后关闭本次启动的进程并移除临时游戏目录。独立的 Patch Probe 和 Relay Smoke 仍通过第 2 节的入口运行。
 
@@ -81,7 +105,7 @@ pwsh -File tests/Invoke-RejoinTest.ps1 -Scenario ForcedEndTurn -Card VOID_FORM
 
 | 入口 | 用法 |
 | --- | --- |
-| `Send-Game <host\|client> <command> [hashtable]` | 可用 `state`、`host`、`join @{ port = $port; rejoin = $true }`、`ready @{ value = $false }`、`vote @{ col = 3; row = 0 }`、`console @{ command = 'energy 3' }`、`play @{ card = 'VOID_FORM' }`、`endTurn`。 |
+| `Send-Game <角色> <command> [hashtable]` | 可用 `state`、`host`、`join @{ port = $port; rejoin = $true }`、`ready @{ value = $false }`、`vote @{ col = 3; row = 0 }`、`console @{ command = 'energy 3' }`、`play @{ card = 'VOID_FORM' }`、`endTurn`、`abortDataSocket`、`return`。四人场景另有 `client2`、`client3`，五人场景再加 `client4`。 |
 | `Wait-Game <角色> <等待条件说明> { param($s) ... }` | 轮询真实游戏状态，成功时返回快照，出错或超时会中止。 |
 | `Restart-TestPeer <角色>` | 终止并重启指定实例，保留其测试资料。 |
 
@@ -137,12 +161,16 @@ pwsh -File tests/Assert-RejoinFirstCard.ps1 -HostLog <房主日志> -ClientLog <
 
 日常维护不需要手工执行版本号、复制目录、上传和 GitHub Release 的整套步骤。
 在确认改动可以发布后，向 Codex 说“提交模组更新”或“发布这个修复”即可；项目
-`AGENTS.md` 和全局 `$sts2-relay-release` 技能会调用：
+`AGENTS.md` 和全局 `$sts2-relay-release` 技能使用以下入口。
 
 ```powershell
-pwsh -NoProfile -File .\scripts\release-update.ps1 `
-  -ChangeType BugFix `
-  -Summary "用户能够观察到的修复内容"
+# 在 PowerShell 7 中运行
+$release = @{
+    ChangeType = 'BugFix'
+    Summary = '修复读档后大厅按钮消失，优化再来一把。'
+    WorkshopNotes = @('修复读档后大厅按钮消失的问题', '优化了再来一把功能体验')
+}
+& .\scripts\release-update.ps1 @release -DryRun
 ```
 
 新增功能时把 `-ChangeType` 改为 `Feature`。脚本从最近一次 `VERSION` 提交后的
@@ -155,14 +183,9 @@ pwsh -NoProfile -File .\scripts\release-update.ps1 `
   `codex/automation-release` 源码分支，并创建 `server-v<版本>` GitHub Release。
 - 只改服务器时不上传未变化的模组；只改模组时不创建服务器 Release。
 
-发布前可先查看计划，不修改任何文件或外部状态：
+发布模组时，`WorkshopNotes` 每项填写一句玩家能看到的变化。省略时沿用 `Summary`。脚本把新版条目放到英文介绍后「更新记录」的第一条，日期用北京时间的 `yy.M.d`，单项直接写，多项自动编号。同一版本重试时替换该条记录。
 
-```powershell
-pwsh -NoProfile -File .\scripts\release-update.ps1 `
-  -ChangeType BugFix `
-  -Summary "计划中的修复" `
-  -DryRun
-```
+预演查看 `WorkshopEntry` 和 `WorkshopDescription`。完整说明按 UTF-8 计算，包含链接、排版标签和换行。达到或超过 8,000 字节时，`LimitReached` 为真，正式执行会在写入版本和上传前停止。通知用户已用字节数和 `BytesToTrim` 给出的最少精简量，确认方案后再继续。仅更新工坊说明也检查容量。预演通过且用户已授权发布时，执行 `& .\scripts\release-update.ps1 @release`。
 
 发布计划列出提交文件、新建的发布归档目录和排除的工作区改动。需要随发布提交测试或
 维护文档时，用 `-IncludeFiles` 指定相对仓库根目录的文件。脚本生成的更新说明等文件

@@ -184,9 +184,19 @@ internal static class RelaySettingsUi
         form.AddChild(reconnect);
         form.AddChild(MakeLabel("settings.rejoin.help", Muted, 21));
         form.AddChild(MakeDivider());
+        CheckButton largeRooms = MakeToggle("settings.large_rooms", RelayConfig.LargeRooms);
+        largeRooms.Disabled = !RelayLargeRooms.Available;
+        form.AddChild(largeRooms);
+        form.AddChild(MakeLabel(RelayLargeRooms.External ? "settings.large_rooms.external" :
+            "settings.large_rooms.help", Muted, 21));
+
         CheckButton settlementOrder = MakeToggle("settings.settlement_order", RelayConfig.ShowSettlementOrder);
         form.AddChild(settlementOrder);
         form.AddChild(MakeLabel("settings.settlement_order.help", Muted, 21));
+        form.AddChild(MakeDivider());
+        CheckButton quickSl = MakeToggle("settings.quick_sl", RelayConfig.QuickSlEnabled);
+        form.AddChild(quickSl);
+        form.AddChild(MakeLabel("settings.quick_sl.help", Muted, 21));
 
         frame.AddChild(MakeDivider());
         HBoxContainer footer = new() { Alignment = BoxContainer.AlignmentMode.End };
@@ -225,9 +235,15 @@ internal static class RelaySettingsUi
         {
             Control[] controls = relay.ButtonPressed
                 ? activeTest == null
-                    ? [relay, host, port.GetLineEdit(), test, nickname, reconnect, settlementOrder, close, save]
-                    : [relay, host, port.GetLineEdit(), nickname, reconnect, settlementOrder, close, save]
-                : [relay, nickname, reconnect, settlementOrder, close, save];
+                    ? [relay, host, port.GetLineEdit(), test, nickname, reconnect, settlementOrder, quickSl, close, save]
+                    : [relay, host, port.GetLineEdit(), nickname, reconnect, settlementOrder, quickSl, close, save]
+                : [relay, nickname, reconnect, settlementOrder, quickSl, close, save];
+            if (!largeRooms.Disabled)
+            {
+                List<Control> focus = controls.ToList();
+                focus.Insert(focus.IndexOf(settlementOrder), largeRooms);
+                controls = focus.ToArray();
+            }
             for (int index = 0; index < controls.Length; index++)
             {
                 Control current = controls[index];
@@ -239,6 +255,7 @@ internal static class RelaySettingsUi
 
         void RefreshEndpoint()
         {
+            largeRooms.Disabled = !relay.ButtonPressed || !RelayLargeRooms.Available;
             host.Editable = relay.ButtonPressed;
             port.Editable = relay.ButtonPressed;
             host.FocusMode = relay.ButtonPressed ? Control.FocusModeEnum.All : Control.FocusModeEnum.None;
@@ -323,7 +340,7 @@ internal static class RelaySettingsUi
             }
 
             RelayConfig.Save(relay.ButtonPressed, reconnect.ButtonPressed, settlementOrder.ButtonPressed,
-                server, serverPort, localName);
+                largeRooms.ButtonPressed, quickSl.ButtonPressed, server, serverPort, localName);
             Close();
         };
 

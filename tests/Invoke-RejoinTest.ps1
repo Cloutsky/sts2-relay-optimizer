@@ -5,6 +5,8 @@ param(
     [string]$Card,
     [string]$DriverExtension,
     [string[]]$ExtraMod = @(),
+    [ValidateRange(5,16)][int]$LargeRoomPlayers = 5,
+    [switch]$CopyGameFiles,
     [switch]$ShowWindows,
     [ValidateRange(0, 60)][int]$HoldSeconds = 0,
     [switch]$NormalSpeed,
@@ -13,9 +15,17 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $builtInScenarios = @{
+    QuickSlCancel = 'QuickSl.ps1'; RejoinQuickSl = 'QuickSl.ps1'
+    QuickSl = 'QuickSl.ps1'; QuickSlDisabled = 'QuickSl.ps1'; LargeRoomQuickSl = 'QuickSl.ps1'
     Lobby = 'Lobby.ps1'; LobbyReady = 'LobbyReady.ps1'; Card = 'Card.ps1'
     ForcedEndTurn = 'ForcedEndTurn.ps1'; PrivateRejoin = 'PrivateRejoin.ps1'
     FirstCard = 'FirstCard.ps1'; EndTurn = 'EndTurn.ps1'
+    FourPlayerRejoin = 'FourPlayerRejoin.ps1'
+    FourPlayerReturn = 'FourPlayerRejoin.ps1'
+    LimitBreakRejoin = 'LimitBreakRejoin.ps1'
+    LargeRoomRejoin = 'LimitBreakRejoin.ps1'
+    LargeRoomMismatch = 'LargeRoomMismatch.ps1'
+    LargeRoomLoad = 'LargeRoomLoad.ps1'
 }
 if (-not $Scenario) {
     throw "Choose -Scenario: $($builtInScenarios.Keys | Sort-Object | Join-String -Separator ', ') or pass a scenario script path."
@@ -29,14 +39,22 @@ $scenarioPath = if ($builtInScenarios.ContainsKey($Scenario)) {
 }
 $scenarioArguments = @{}
 if ($Card) { $scenarioArguments.Card = $Card }
+if ($Scenario -eq 'FourPlayerReturn') { $scenarioArguments.UseReturnMenu = $true }
+$clients = @('client')
+if ($Scenario -in @('FourPlayerRejoin', 'FourPlayerReturn')) { $clients += @('client2', 'client3') }
+if ($Scenario -in @('LargeRoomQuickSl', 'LargeRoomRejoin', 'LimitBreakRejoin')) {
+    $clients += @(2..($LargeRoomPlayers - 1) | ForEach-Object { "client$_" })
+}
+$roles = @('host') + $clients
 $timer = [Diagnostics.Stopwatch]::StartNew()
 $project = Split-Path $PSScriptRoot
 $game = (Resolve-Path -LiteralPath $GameRoot).Path
 $data = Join-Path $game 'data_sts2_windows_x86_64'
 $id = 'relay-rejoin-' + [Guid]::NewGuid().ToString('N').Substring(0, 12)
 $logs = Join-Path $project "test-results/$id"
-# The stage must be on the game's NTFS volume so the large engine assets can be hard-linked.
+# Hard links require the game volume. Use a local copy when only the workspace is writable.
 $stageParent = Join-Path ([IO.Path]::GetPathRoot($game)) 'CodexTest'
+if ($CopyGameFiles) { $stageParent = $logs }
 $stage = Join-Path $stageParent $id
 $stageCreated = $false
 $processes = [Collections.Generic.List[Diagnostics.Process]]::new()
@@ -45,6 +63,7 @@ $mailboxes = @{}
 $states = @{}
 $phase = 'build'
 $report = [ordered]@{ status = 'FAIL'; scenario = [IO.Path]::GetFileNameWithoutExtension($scenarioPath); logs = $logs }
+if ($builtInScenarios.ContainsKey($Scenario)) { $report.scenario = $Scenario }
 $speed = if ($NormalSpeed) { 'normal' } else { 'fast' }
 $report.speed = $speed
 
@@ -66,23 +85,36 @@ function Stop-TestProcess([Diagnostics.Process]$Process) {
     }
 }
 
-function Start-TestPeer([ValidateSet('host','client')][string]$Role) {
+function Add-TestGameFile([string]$Source, [string]$Destination) {
+    if ($CopyGameFiles) { Copy-Item -LiteralPath $Source -Destination $Destination }
+    else { $null = New-Item -ItemType HardLink -Path $Destination -Target $Source }
+}
+
+function Start-TestPeer([string]$Role) {
+    $index = [array]::IndexOf($roles, $Role.ToLowerInvariant())
+    if ($index -lt 0) { throw "Unknown test peer $Role." }
     $directory = Join-Path $logs "$Role/data"
     $mailbox = Join-Path $logs "$Role/mailbox"
     $null = New-Item -ItemType Directory -Path $directory, $mailbox -Force
-    $number = if ($Role -eq 'host') { 1 } else { 2 }
+    $number = $index + 1
     $config = Join-Path $directory 'SlayTheSpire2/sts2_relay_optimizer'
     $settings = Join-Path $directory 'SlayTheSpire2/default/1'
     $null = New-Item -ItemType Directory -Path $config, $settings -Force
     Write-Json (Join-Path $config 'config.json') @{
-        Enabled = $true; ReconnectEnabled = $true; ServerHost = '127.0.0.1'
-        ServerPort = $port; Nickname = "RelayTest-$Role"; ClientNetId = "90000000000000000$number"
+        LargeRooms = $Role -eq 'host' -and $Scenario -in @('LargeRoomQuickSl', 'LargeRoomRejoin', 'LimitBreakRejoin', 'LargeRoomMismatch')
+        QuickSlEnabled = $Scenario -ne 'QuickSlDisabled' -or $Role -eq 'host'
+        Enabled = $true; ReconnectEnabled = $Scenario -ne 'LargeRoomQuickSl'; ServerHost = '127.0.0.1'
+        ServerPort = $port; Nickname = "RelayTest-$Role"; ClientNetId = (900000000000000000L + $number).ToString()
     }
     $settingsFile = Join-Path $settings 'settings.save'
     if (-not (Test-Path -LiteralPath $settingsFile)) {
+        $modList = @()
+        if ($Role -eq 'host' -and $Scenario -eq 'LargeRoomMismatch') {
+            $modList += @{ id = 'STS2-MultiplayerLimitBreak'; is_enabled = $false; source = 'mods_directory' }
+        }
         Write-Json $settingsFile @{
             schema_version = 8; seen_ea_disclaimer = $true; skip_intro_logo = $true; language = 'eng'
-            mod_settings = @{ mods_enabled = $true; mod_list = @() }
+            mod_settings = @{ mods_enabled = $true; mod_list = $modList }
         }
     }
     $saves = Join-Path $settings 'modded/profile1/saves'
@@ -96,7 +128,7 @@ function Start-TestPeer([ValidateSet('host','client')][string]$Role) {
     $windowStyle = 'Hidden'
     if ($ShowWindows) {
         $windowStyle = 'Normal'
-        $position = if ($Role -eq 'host') { '0,40' } else { '900,40' }
+        $position = "$(($index % 2) * 900),$(40 + [math]::Floor($index / 2) * 570)"
         $gameArguments += @('--windowed', '--resolution', '900x540', '--position', $position)
     } else {
         $gameArguments += '--headless'
@@ -109,7 +141,7 @@ function Start-TestPeer([ValidateSet('host','client')][string]$Role) {
     $mailboxes[$Role] = $mailbox
 }
 
-function Restart-TestPeer([ValidateSet('host','client')][string]$Role) {
+function Restart-TestPeer([string]$Role) {
     Stop-TestProcess $games[$Role]
     foreach ($name in @('request.json', 'request.json.tmp', 'response.json', 'response.json.tmp')) {
         $file = Join-Path $mailboxes[$Role] $name
@@ -120,11 +152,12 @@ function Restart-TestPeer([ValidateSet('host','client')][string]$Role) {
 }
 
 function Send-Game(
-    [ValidateSet('host','client')][string]$Role,
+    [string]$Role,
     [string]$Command,
     [hashtable]$Arguments = @{}
 ) {
     $process = $games[$Role]
+    if ($null -eq $process) { throw "Test peer $Role has not started." }
     $directory = $mailboxes[$Role]
     $request = Join-Path $directory 'request.json'
     $response = Join-Path $directory 'response.json'
@@ -188,13 +221,13 @@ try {
     Get-ChildItem -LiteralPath $game -File | Where-Object {
         $_.Name -in @('SlayTheSpire2.exe', 'SlayTheSpire2.pck', 'release_info.json', 'crashpad_handler.exe') -or $_.Extension -eq '.dll'
     } | ForEach-Object {
-        $null = New-Item -ItemType HardLink -Path (Join-Path $stage $_.Name) -Target $_.FullName
+        Add-TestGameFile $_.FullName (Join-Path $stage $_.Name)
     }
     foreach ($file in Get-ChildItem -LiteralPath $data -File -Recurse) {
         $relative = [IO.Path]::GetRelativePath($data, $file.FullName)
         $path = Join-Path $stagedData $relative
         $null = New-Item -ItemType Directory -Path (Split-Path $path) -Force
-        $null = New-Item -ItemType HardLink -Path $path -Target $file.FullName
+        Add-TestGameFile $file.FullName $path
     }
     foreach ($pair in @(
         @{ dll = $modDll; manifest = Join-Path $project 'sts2_relay_optimizer.json' }
@@ -236,10 +269,9 @@ try {
     if (-not $health) { throw 'Local relay health check timed out.' }
 
     $phase = 'scenario'
-    Start-TestPeer host
-    Start-TestPeer client
+    foreach ($role in $roles) { Start-TestPeer $role }
     $report.result = & $scenarioPath @scenarioArguments
-    foreach ($role in @('host','client')) { $null = Send-Game $role state }
+    foreach ($role in $roles) { $null = Send-Game $role state }
     if ($HoldSeconds) { Start-Sleep -Seconds $HoldSeconds }
     $report.status = 'PASS'
 }

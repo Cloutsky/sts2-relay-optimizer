@@ -23,6 +23,9 @@ internal static class RelayPatches
         private static void Postfix(ref PeerVersionInfo __result)
         {
             __result.otherMods ??= new List<string>();
+            RelayQuickSl.Advertise(__result.otherMods);
+            if (RelayLargeRooms.Available && !__result.otherMods.Contains(RelayLargeRooms.Capability))
+                __result.otherMods.Add(RelayLargeRooms.Capability);
             if (!__result.otherMods.Contains(RelayLobbyChannel.Capability, StringComparer.Ordinal))
             {
                 __result.otherMods.Add(RelayLobbyChannel.Capability);
@@ -144,6 +147,9 @@ internal static class RelayPatches
     [HarmonyPatch(typeof(NetHostGameService), nameof(NetHostGameService.StartSteamHost))]
     private static class SteamHostToRelayPatch
     {
+        // Let Multiplayer Limit Break set maxClients and publish the host's
+        // settings before we skip Steam. Harmony skips later ref prefixes.
+        [HarmonyPriority(Priority.Last)]
         private static bool Prefix(
             NetHostGameService __instance,
             int maxClients,

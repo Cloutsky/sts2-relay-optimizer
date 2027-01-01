@@ -12,15 +12,17 @@
 
 ## 当前状态
 
-- 当前发布版本：`1.7.1`（修复读档大厅与加入房间，提前显示再来一把）
+- 当前发布版本：`1.8.0`（新增超大型房间和多人快速 SL）
 - 目标游戏版本：`0.115.0`
-- 当前服务器版本：`1.6.1`（纯 HTTP/WebSocket 中继）
+- 当前服务器版本：`1.7.0`（纯 HTTP/WebSocket 中继）
 - DLL 内部客户端兼容版本：`1.4.0`
 - 中转协议版本：`4`
-- GitHub 服务器发布版：`v1.6.1`
+- GitHub 服务器发布版：`v1.7.0`
 - 最低游戏版本：`0.115.0`
 
 Steam 创意工坊发布游戏模组，服务器程序从 GitHub Release 单独下载。DLL 内部以 `1.4.0` 作为房间兼容版本。
+
+中转房默认 4 人，房主可在设置中开启最多 16 人的超大型房间。9–16 人需要服务端 1.7.0 或更高版本。多人快速 SL 默认开启，房主可从暂停菜单带全队回到最近的自动存档，无需投票。任一玩家可在进房前关闭该功能。详见[使用指南](docs/USAGE.md)。
 
 游戏仍处于抢先体验阶段。后续更新可能改变内部程序集并导致 Harmony 补丁失效。当前版本针对 `0.115.0` 构建。
 
@@ -30,9 +32,9 @@ Steam 创意工坊发布游戏模组，服务器程序从 GitHub Release 单独�
 
 准备一台拥有公网 IP 或域名的 Windows/Linux 服务器。服务器只需对外开放 HTTP/WebSocket 端口，默认 `39000/TCP`。
 
-- [Windows 服务器发布包](https://github.com/Cloutsky/sts2-relay-optimizer/releases/download/server-v1.6.1/sts2_relay_server-windows-x64-1.6.1.zip)
-- [Linux 服务器发布包](https://github.com/Cloutsky/sts2-relay-optimizer/releases/download/server-v1.6.1/sts2_relay_server-linux-x64-1.6.1.zip)
-- [仓库内服务器归档](releases/server-v1.6.1/)
+- [Windows 服务器发布包](https://github.com/Cloutsky/sts2-relay-optimizer/releases/download/server-v1.7.0/sts2_relay_server-windows-x64-1.7.0.zip)
+- [Linux 服务器发布包](https://github.com/Cloutsky/sts2-relay-optimizer/releases/download/server-v1.7.0/sts2_relay_server-linux-x64-1.7.0.zip)
+- [仓库内服务器归档](releases/server-v1.7.0/)
 
 完整部署步骤见[玩家与服务器部署指南](docs/USAGE.md)。
 

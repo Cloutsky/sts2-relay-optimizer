@@ -30,6 +30,8 @@ internal sealed class WebSocketNetClient : NetClient
     public override ulong NetId => _netId;
     public override ulong HostNetId => 1;
     internal RelayClientRuntime Runtime => _runtime;
+    internal bool LargeRoom { get; set; }
+    internal bool IncompatibleLargeRoom { get; set; }
     // The game passes this value to Steam as steam_player_group. Host and
     // clients must report the same room identifier so friends are grouped
     // together in Steam's "playing with" status.
@@ -104,7 +106,11 @@ internal sealed class WebSocketNetClient : NetClient
                     }
                     finally
                     {
-                        _ = _runtime.DisposeAsync().AsTask();
+                        // A host refusal also closes the data socket. Release the unfinished
+                        // join instead of leaving a ghost seat until the relay timeout.
+                        _ = IncompatibleLargeRoom
+                            ? _runtime.AbortJoinAsync(_runtime.IsRejoining || _runtime.HasReturnRun)
+                            : _runtime.DisposeAsync().AsTask();
                     }
                     break;
             }
@@ -250,7 +256,8 @@ internal sealed class WebSocketNetHost : NetHost
                     if (_peers.Remove(message.SenderId))
                     {
                         RelayLog.Info($"WebSocket 客机已断开：{message.SenderId}。");
-                        if (RelayRejoinPolicy.Enabled)
+                        if (RelayRejoinPolicy.Enabled &&
+                            !(_handler is NetHostGameService service && RelayQuickSl.IsLeaving(service)))
                         {
                             RelayRejoinCoordinator.MarkClientOfflineAndTryAdvance(
                                 message.SenderId);

@@ -2,24 +2,26 @@
 
 function Start-TestCombat([string]$Seed = 'RELAYREJOIN') {
     $null = Open-TestLobby
-    $null = Send-Game client ready
+    foreach ($role in $clients) { $null = Send-Game $role ready }
     $null = Send-Game host ready @{ seed = $Seed }
 
     $map = Wait-Game host 'travel available' { param($s) $s.canVote }
-    $null = Wait-Game client 'travel available' { param($s) $s.canVote }
+    foreach ($role in $clients) { $null = Wait-Game $role 'travel available' { param($s) $s.canVote } }
     $point = $map.map | Where-Object type -eq Monster | Select-Object -First 1
     if (-not $point) { throw 'The first map has no reachable combat.' }
     $vote = @{ col = $point.col; row = $point.row }
-    $null = Send-Game host vote $vote
-    $null = Send-Game client vote $vote
+    foreach ($role in $roles) { $null = Send-Game $role vote $vote }
     $left = Wait-Game host 'native combat play phase' { param($s) $s.play }
-    $right = Wait-Game client 'native combat play phase' { param($s) $s.play }
-    if (-not $left.location -or $left.location -ne $right.location -or $left.turn -ne $right.turn -or
-        $left.player -eq $right.player -or $right.player -notin $left.peers) {
-        throw 'Host and client did not enter the same networked combat.'
+    foreach ($role in $clients) {
+        $right = Wait-Game $role 'native combat play phase' { param($s) $s.play }
+        if (-not $left.location -or $left.location -ne $right.location -or $left.turn -ne $right.turn -or
+            $left.player -eq $right.player -or $right.player -notin $left.peers -or
+            $right.combatPlayers.Count -ne $roles.Count) {
+            throw "Host and $role did not enter the same networked combat."
+        }
     }
     $report.combatSeconds = [math]::Round($timer.Elapsed.TotalSeconds, 1)
-    return $right
+    return $states.client
 }
 
 function Play-TestCard([string]$Card, [ValidateSet('host','client')][string]$Role = 'client') {
@@ -42,37 +44,48 @@ function Play-TestCard([string]$Card, [ValidateSet('host','client')][string]$Rol
     Confirm-TestCard $sent
 }
 
-function Confirm-TestCard($Sent) {
+function Confirm-TestCard($Sent, [string[]]$Peers = $roles) {
     $cardId = $Sent.Card
-    $left = Wait-Game host "native card $cardId completed" {
-        param($s)
-        $s.lastCard.Card -eq $cardId -and $s.lastCard.Peer -eq $Sent.Peer -and $s.lastCard.Index -eq $Sent.Index
+    $expected = $null
+    foreach ($peer in $Peers) {
+        $state = Wait-Game $peer "native card $cardId completed" {
+            param($s)
+            $s.lastCard.Card -eq $cardId -and $s.lastCard.Peer -eq $Sent.Peer -and $s.lastCard.Index -eq $Sent.Index
+        }
+        $actual = $state.lastCard
+        if ($null -eq $expected) { $expected = $actual }
+        if ($null -eq $actual.ChecksumId -or $null -eq $actual.Checksum -or
+            $expected.ChecksumId -ne $actual.ChecksumId -or $expected.Checksum -ne $actual.Checksum -or
+            $actual.Target -ne $Sent.Target) {
+            throw "Native $cardId card action differs on $peer."
+        }
     }
-    $right = Wait-Game client "native card $cardId completed" {
-        param($s)
-        $s.lastCard.Card -eq $cardId -and $s.lastCard.Peer -eq $Sent.Peer -and $s.lastCard.Index -eq $Sent.Index
-    }
-    if ($null -eq $left.lastCard.ChecksumId -or $null -eq $left.lastCard.Checksum -or
-        $left.lastCard.ChecksumId -ne $right.lastCard.ChecksumId -or
-        $left.lastCard.Checksum -ne $right.lastCard.Checksum -or
-        $left.lastCard.Target -ne $Sent.Target -or $right.lastCard.Target -ne $Sent.Target) {
-        throw "Native $cardId card action differs between the peers."
-    }
-    return $left.lastCard
+    return $expected
 }
 
-function Restore-TestClient($Before) {
+function Restore-TestClient($Before, [string]$Role = 'client', [scriptblock]$WhileOffline, [switch]$UseReturnMenu) {
     $previousAccepts = (Send-Game host state).hostRecoveryCount
-    Restart-TestPeer client
+    if ($UseReturnMenu) { $null = Send-Game $Role abortDataSocket }
+    else { Restart-TestPeer $Role }
     $null = Wait-Game host 'client disconnected' { param($s) $Before.player -notin $s.peers }
-    $null = Wait-Game client 'restarted main menu' { param($s) $s.menu }
-    $joined = Send-Game client join @{ port = $port; rejoin = $true }
-    if (-not $joined.privateRoom) { throw 'Client did not discover a private rejoin room.' }
-    $left = Wait-Game host 'relay accepted the recovered client' {
-        param($s)
-        $s.hostRecoveryCount -gt $previousAccepts -and $s.hostAccepted -eq $Before.player
+    if ($WhileOffline) { & $WhileOffline | Out-Null }
+    $null = Wait-Game $Role 'main menu after disconnect' { param($s) $s.menu -and -not $s.connected }
+    if ($UseReturnMenu) {
+        $null = Send-Game $Role return
+    } else {
+        $joined = Send-Game $Role join @{ port = $port; rejoin = $true }
+        if (-not $joined.privateRoom) { throw 'Client did not discover a private rejoin room.' }
     }
-    $right = Wait-Game client 'restored native play phase' { param($s) $s.restoredCardIds -and $s.play }
+    try {
+        $left = Wait-Game host 'relay accepted the recovered client' {
+            param($s)
+            $s.hostRecoveryCount -gt $previousAccepts -and $s.hostAccepted -eq $Before.player
+        }
+    } catch {
+        if ($UseReturnMenu) { $null = Send-Game $Role state }
+        throw
+    }
+    $right = Wait-Game $Role 'restored native play phase' { param($s) $s.restoredCardIds -and $s.play }
     if ($right.player -ne $Before.player -or $right.location -ne $Before.location -or
         $left.location -ne $right.location -or $right.turn -ne $Before.turn -or $left.turn -ne $right.turn -or
         ($Before.hand -join ',') -ne ($right.hand -join ',')) {

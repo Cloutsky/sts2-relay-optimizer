@@ -41,7 +41,8 @@ internal static class RelayRunningJoin
         long? expectedStartTime = null,
         Action? onReturnCommit = null,
         Action<NetError>? onReturnJoinRejected = null,
-        bool allowRunning = true)
+        bool allowRunning = true,
+        Action<INetClientGameService>? onLoaded = null)
     {
         using CancellationTokenSource attempt = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         if (!PendingJoins.TryAdd(screen, attempt))
@@ -122,6 +123,7 @@ internal static class RelayRunningJoin
                 {
                     committed = true;
                     onReturnCommit?.Invoke();
+                    onLoaded?.Invoke(joinFlow.NetService);
                 });
                 return true;
             }
@@ -206,7 +208,13 @@ internal static class RelayRunningJoin
             }
             if (!attempt.IsCancellationRequested && (onReturnCommit == null || committed))
             {
-                if (timedOut || !allowRunning || error is ClientConnectionFailedException)
+                if (joinFlow?.NetService is NetClientGameService
+                    { NetClient: WebSocketNetClient { IncompatibleLargeRoom: true } })
+                {
+                    RelayUi.ShowMessage(RelayText.Get("settings.large_rooms"),
+                        RelayText.Get("room.large_incompatible"));
+                }
+                else if (timedOut || !allowRunning || error is ClientConnectionFailedException)
                 {
                     var info = timedOut ? new NetErrorInfo(NetError.Timeout, selfInitiated: false)
                         : error is ClientConnectionFailedException failed ? failed.info
