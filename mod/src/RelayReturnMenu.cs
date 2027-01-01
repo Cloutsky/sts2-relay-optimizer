@@ -15,6 +15,7 @@ using MegaCrit.Sts2.Core.Nodes.GodotExtensions;
 using MegaCrit.Sts2.Core.Nodes.Multiplayer;
 using MegaCrit.Sts2.Core.Nodes.Screens.MainMenu;
 using MegaCrit.Sts2.Core.Runs;
+using MegaCrit.Sts2.Core.Saves;
 
 namespace Sts2RelayOptimizer;
 
@@ -84,13 +85,14 @@ internal static class RelayReturnMenu
         }
     }
 
-    private static void Refresh(NMultiplayerSubmenu screen)
+    internal static void Refresh(NMultiplayerSubmenu screen)
     {
         if (!Buttons.TryGetValue(screen, out NSubmenuButton? button))
         {
             return;
         }
-        button.Visible = RelayConfig.Enabled && RelayReturnStore.GetGuest() != null;
+        button.Visible = RelayConfig.MultipleSaves(SaveManager.Instance.CurrentProfileId) &&
+            RelayConfig.Enabled && RelayReturnStore.GetGuest() != null;
         if (AccessTools.Field(typeof(NSubmenuButton), "_title")?.GetValue(button) is MegaLabel title)
         {
             title.SetTextAutoSize(RelayText.Get("return.title"));
@@ -143,7 +145,8 @@ internal static class RelayReturnMenu
 
     private static void Open(NMultiplayerSubmenu screen, NSubmenuButton button)
     {
-        if (!RelayConfig.Enabled || RelayReturnStore.GetGuest() is not { } record ||
+        if (!RelayConfig.MultipleSaves(SaveManager.Instance.CurrentProfileId) ||
+            !RelayConfig.Enabled || RelayReturnStore.GetGuest() is not { } record ||
             NModalContainer.Instance is not { OpenModal: null } container ||
             NGenericPopup.Create() is not { } popup)
         {
@@ -379,6 +382,8 @@ internal static class RelayReturnPatches
         private static async Task<JoinResult> ForgetPreviousAsync(JoinFlow flow, Task<JoinResult> pending)
         {
             JoinResult result = await pending;
+            // A restored Steam run has already opened. Skip the native RunInProgress popup/disconnect.
+            if (RelayRunningJoin.ConsumeRestored(flow)) result.sessionState = null;
             if (RelayReturnStore.GetGuest() is { } record &&
                 (flow.NetService is not NetClientGameService { NetClient: WebSocketNetClient client } ||
                  client.Runtime.RoomId != record.RoomId))

@@ -322,6 +322,7 @@ internal sealed class RelayHostRuntime : IAsyncDisposable
             ["modVersion"] = RelayBuildInfo.ModVersion,
             ["featureVersion"] = RelayBuildInfo.FeatureVersion,
             ["reconnectEnabled"] = RelayConfig.ReconnectEnabled,
+            ["hideModList"] = !RelayConfig.ShowModList,
             ["savedSlots"] = new JsonArray(savedSlots.Select(slot =>
                 (JsonNode)new JsonObject
                 {
@@ -958,6 +959,7 @@ internal sealed class RelayClientRuntime : IAsyncDisposable
             ["modVersion"] = RelayBuildInfo.ModVersion,
             ["featureVersion"] = RelayBuildInfo.FeatureVersion,
             ["reconnectEnabled"] = RelayConfig.ReconnectEnabled,
+            ["hideModList"] = !RelayConfig.ShowModList,
             ["rejoinToken"] = rejoinToken ?? string.Empty,
             ["joinRequestId"] = Guid.NewGuid().ToString("N")
         };

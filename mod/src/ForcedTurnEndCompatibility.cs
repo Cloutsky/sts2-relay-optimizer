@@ -8,7 +8,6 @@ using MegaCrit.Sts2.Core.Commands;
 using MegaCrit.Sts2.Core.Context;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.GameActions;
-using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Runs;
 
 namespace Sts2RelayOptimizer;
@@ -30,8 +29,7 @@ internal static class ForcedTurnEndCompatibilityPatches
 
             RunManager? runManager = RunManager.Instance;
             if (runManager == null ||
-                runManager.NetService.Type is not
-                    (NetGameType.Host or NetGameType.Client) ||
+                !RelayRoomFeatures.SyncTurns(runManager.NetService) ||
                 player.PlayerCombatState == null)
             {
                 return true;
@@ -67,6 +65,8 @@ internal static class ForcedTurnEndCompatibilityPatches
             ref bool canBackOut,
             out int __state)
         {
+            __state = 0;
+            if (!RelayRoomFeatures.SyncTurns(RunManager.Instance.NetService)) return;
             if (player.Creature.IsDead)
             {
                 canBackOut = false;
@@ -101,7 +101,8 @@ internal static class ForcedTurnEndCompatibilityPatches
     {
         private static bool Prefix(Player player, ref bool __result)
         {
-            if (!ForcedTurnEndState.IsForcedCurrentTurn(player))
+            if (!RelayRoomFeatures.SyncTurns(RunManager.Instance.NetService) ||
+                !ForcedTurnEndState.IsForcedCurrentTurn(player))
             {
                 return true;
             }

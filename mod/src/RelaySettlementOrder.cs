@@ -19,6 +19,20 @@ internal static class RelaySettlementOrder
     [HarmonyPatch(typeof(NMultiplayerPlayerExpandedState), nameof(NMultiplayerPlayerExpandedState._Ready))]
     private static class ExpandedPlayerNamePatch
     {
+        private static void Postfix(NMultiplayerPlayerExpandedState __instance, Player ____player)
+        {
+            if (__instance.GetNodeOrNull<MegaRichTextLabel>("%PlayerNameLabel") is not { } label) return;
+            string title = label.Text;
+            void RefreshGold()
+            {
+                if (GodotObject.IsInstanceValid(label))
+                    label.SetTextAutoSize($"{title}    [color=#ffd875][img=top]res://images/packed/sprite_fonts/gold_icon.png[/img] {____player.Gold}[/color]");
+            }
+            RefreshGold();
+            ____player.GoldChanged += RefreshGold;
+            __instance.TreeExiting += () => ____player.GoldChanged -= RefreshGold;
+        }
+
         private static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
         {
             var native = AccessTools.Method(typeof(PlatformUtil), nameof(PlatformUtil.GetPlayerName));

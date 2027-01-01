@@ -6,6 +6,7 @@ internal sealed partial class WebRelayServer
 {
     private sealed class LobbyMember
     {
+        public bool HideModList { get; init; }
         public JsonArray? Mods { get; set; }
     }
 
@@ -31,7 +32,7 @@ internal sealed partial class WebRelayServer
             }
 
             bool active = isHost || client?.Data != null;
-            if (request["mods"] is JsonArray mods)
+            if (!member.HideModList && request["mods"] is JsonArray mods)
             {
                 member.Mods = ReadLobbyMods(mods);
             }
@@ -62,8 +63,12 @@ internal sealed partial class WebRelayServer
 
     private static JsonArray BuildLobbyModLists(Room room)
     {
-        JsonArray players = new(BuildLobbyModList(1, room.HostName, room.HostLobbyMember));
-        foreach (ClientState client in room.Clients.Where(client => client.Data != null))
+        JsonArray players = new();
+        if (!room.HostLobbyMember.HideModList)
+        {
+            players.Add(BuildLobbyModList(1, room.HostName, room.HostLobbyMember));
+        }
+        foreach (ClientState client in room.Clients.Where(client => client.Data != null && !client.LobbyMember.HideModList))
         {
             players.Add(BuildLobbyModList(client.NetId, client.Name, client.LobbyMember));
         }

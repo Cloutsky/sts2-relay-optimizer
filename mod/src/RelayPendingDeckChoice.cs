@@ -414,7 +414,7 @@ internal sealed partial class RelayPendingDeckChoice
         private static bool Prefix(ulong peerId)
         {
             RunManager manager = RunManager.Instance;
-            if (!RelayRejoinPolicy.Enabled || manager.IsChangingRooms ||
+            if (!RelayRoomFeatures.CanRecoverRun || manager.IsChangingRooms ||
                 manager.DebugOnlyGetState()?.GetPlayer(peerId) is not { } player ||
                 Find(player, Kind.Smith) is not { ChoiceId: not null, Releasing: false } work)
             {
@@ -437,7 +437,8 @@ internal sealed partial class RelayPendingDeckChoice
         private static void Prefix(AbstractRoom __instance, IRunState? runState)
         {
             RunManager manager = RunManager.Instance;
-            if (runState is not RunState run || manager.RunLobby is not { } lobby || !Active.TryGetValue(run, out var works))
+            if (!RelayRoomFeatures.CanRecoverRun || runState is not RunState run ||
+                manager.RunLobby is not { } lobby || !Active.TryGetValue(run, out var works))
             {
                 return;
             }

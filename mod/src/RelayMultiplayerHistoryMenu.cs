@@ -41,8 +41,10 @@ internal static class RelayMultiplayerHistoryMenu
             MenuState state = new() { NewRun = newRun, History = history };
             Menus.Add(__instance, state);
             newRun.Connect(NClickableControl.SignalName.Released, Callable.From<NButton>(button =>
-                AccessTools.Method(typeof(NMultiplayerSubmenu), "OnHostPressed")
-                    .Invoke(__instance, [button])));
+            {
+                if (newRun.IsVisibleInTree() && RelayConfig.MultipleSaves(SaveManager.Instance.CurrentProfileId))
+                    AccessTools.Method(typeof(NMultiplayerSubmenu), "OnHostPressed").Invoke(__instance, [button]);
+            }));
             history.Connect(NClickableControl.SignalName.Released, Callable.From<NButton>(_ =>
                 ShowHistory(__instance, state)));
             Refresh(__instance);
@@ -96,18 +98,21 @@ internal static class RelayMultiplayerHistoryMenu
         corner.OffsetTop = -38 - button.Size.Y * scale;
         corner.AddChild(button);
 
-        NSubmenuButton join = screen.GetNode<NSubmenuButton>("ButtonContainer/JoinButton");
-        join.FocusNeighborBottom = join.GetPathTo(button);
         return button;
     }
 
-    private static void Refresh(NMultiplayerSubmenu screen)
+    internal static void Refresh(NMultiplayerSubmenu screen)
     {
         if (!Menus.TryGetValue(screen, out MenuState? state))
         {
             return;
         }
-        state.NewRun.Visible = SaveManager.Instance.HasMultiplayerRunSave;
+        bool enabled = RelayConfig.MultipleSaves(SaveManager.Instance.CurrentProfileId);
+        state.NewRun.Visible = enabled && SaveManager.Instance.HasMultiplayerRunSave;
+        state.History.Visible = enabled;
+        var join = screen.GetNode<NSubmenuButton>("ButtonContainer/JoinButton");
+        join.FocusNeighborBottom = enabled ? join.GetPathTo(state.History) : new NodePath("");
+        if (!enabled) return;
         MegaLabel caption = state.NewRun.GetNode<MegaLabel>("%Title");
         caption.SetTextAutoSize(RelayText.Get("history.new"));
         RelayText.ApplyFont(caption);
@@ -121,7 +126,7 @@ internal static class RelayMultiplayerHistoryMenu
 
     private static void ShowHistory(NMultiplayerSubmenu screen, MenuState state)
     {
-        if (state.Busy)
+        if (state.Busy || !RelayConfig.MultipleSaves(SaveManager.Instance.CurrentProfileId))
         {
             return;
         }

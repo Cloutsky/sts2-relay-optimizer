@@ -12,12 +12,12 @@
 
 ## 当前状态
 
-- 当前发布版本：`1.8.1`（宝箱猜拳可选手势）
+- 当前发布版本：`1.8.3`（决策历史与 Steam 混装优化）
 - 目标游戏版本：`0.115.0`
-- 当前服务器版本：`1.7.0`（纯 HTTP/WebSocket 中继）
+- 当前服务器版本：`1.8.0`（纯 HTTP/WebSocket 中继）
 - DLL 内部客户端兼容版本：`1.4.0`
 - 中转协议版本：`4`
-- GitHub 服务器发布版：`v1.7.0`
+- GitHub 服务器发布版：`v1.8.0`
 - 最低游戏版本：`0.115.0`
 
 Steam 创意工坊发布游戏模组，服务器程序从 GitHub Release 单独下载。DLL 内部以 `1.4.0` 作为房间兼容版本。
@@ -32,9 +32,9 @@ Steam 创意工坊发布游戏模组，服务器程序从 GitHub Release 单独�
 
 准备一台拥有公网 IP 或域名的 Windows/Linux 服务器。服务器只需对外开放 HTTP/WebSocket 端口，默认 `39000/TCP`。
 
-- [Windows 服务器发布包](https://github.com/Cloutsky/sts2-relay-optimizer/releases/download/server-v1.7.0/sts2_relay_server-windows-x64-1.7.0.zip)
-- [Linux 服务器发布包](https://github.com/Cloutsky/sts2-relay-optimizer/releases/download/server-v1.7.0/sts2_relay_server-linux-x64-1.7.0.zip)
-- [仓库内服务器归档](releases/server-v1.7.0/)
+- [Windows 服务器发布包](https://github.com/Cloutsky/sts2-relay-optimizer/releases/download/server-v1.8.0/sts2_relay_server-windows-x64-1.8.0.zip)
+- [Linux 服务器发布包](https://github.com/Cloutsky/sts2-relay-optimizer/releases/download/server-v1.8.0/sts2_relay_server-linux-x64-1.8.0.zip)
+- [仓库内服务器归档](releases/server-v1.8.0/)
 
 完整部署步骤见[玩家与服务器部署指南](docs/USAGE.md)。
 

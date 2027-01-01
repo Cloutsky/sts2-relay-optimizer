@@ -206,7 +206,7 @@ internal static class RelayRejoinCoordinator
 
     public static void BeginHostResume(ulong peerId)
     {
-        if (!RelayRejoinPolicy.Enabled ||
+        if (!RelayRoomFeatures.CanRecoverRun ||
             RunManager.Instance.NetService is not NetHostGameService host ||
             !host.IsConnected ||
             RunManager.Instance.DebugOnlyGetState() is not { } run)
@@ -485,7 +485,8 @@ internal static class RelayRejoinCoordinator
             return;
         }
         DetachRunHandlers();
-        if (!RelayConfig.ReconnectEnabled)
+        RelayRoomFeatures.Seal(netService);
+        if (!RelayRoomFeatures.ListenForRecovery(netService))
         {
             return;
         }
@@ -925,6 +926,7 @@ internal static class RelayRejoinCoordinatorPatches
         private static void Prefix(RunManager __instance)
         {
             RelayRejoinLocationCompatibility.Disarm(__instance.RunLocationTargetedBuffer);
+            RelayRoomFeatures.Clear(__instance.NetService);
             RelayRejoinCoordinator.DetachRunHandlers();
             RelayRejoinPause.Reset();
         }
@@ -937,7 +939,7 @@ internal static class RelayRejoinCoordinatorPatches
     {
         private static void Postfix()
         {
-            if (RelayRejoinPolicy.Enabled)
+            if (RelayRoomFeatures.CanRecoverRun)
             {
                 RelayRejoinCoordinator.RetryOfflineReadySignals();
             }
@@ -950,7 +952,7 @@ internal static class RelayRejoinCoordinatorPatches
         private static bool Prefix(RunLobby __instance, ClientRejoinRequestMessage message, ulong senderId, out bool __state)
         {
             __state = false;
-            if (!RelayRejoinPolicy.Enabled)
+            if (RunManager.Instance.RunLobby != __instance || !RelayRoomFeatures.CanRecoverRun)
             {
                 return true;
             }

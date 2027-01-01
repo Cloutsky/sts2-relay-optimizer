@@ -63,7 +63,7 @@ internal static class RelayRejoinLocationCompatibility
             Disarm(buffer);
             return;
         }
-        if (RelayRejoinPolicy.Enabled)
+        if (RelayRoomFeatures.CanRecoverRun)
         {
             ExpandVisitedLocations(scope);
         }

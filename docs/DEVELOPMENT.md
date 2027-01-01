@@ -57,6 +57,9 @@ pwsh -File tests/RelaySmoke.ps1 -Port 39231 -ServerExecutable <服务器exe> -Ch
 ```powershell
 pwsh -File tests/Invoke-RejoinTest.ps1 -Scenario Lobby -ShowWindows -HoldSeconds 30
 pwsh -File tests/Invoke-RejoinTest.ps1 -Scenario LobbyReady
+pwsh -File tests/Invoke-RejoinTest.ps1 -Scenario RoomFeatures
+pwsh -File tests/Invoke-RejoinTest.ps1 -Scenario DecisionHistory -TimeoutSeconds 50
+pwsh -File tests/Invoke-RejoinTest.ps1 -Scenario TreasureFightDisabled
 pwsh -File tests/Invoke-RejoinTest.ps1 -Scenario TreasureFight -TimeoutSeconds 40
 pwsh -File tests/Invoke-RejoinTest.ps1 -Scenario FourPlayerTreasureFight -TimeoutSeconds 55
 pwsh -File tests/Invoke-RejoinTest.ps1 -Scenario QuickSl -TimeoutSeconds 60
@@ -80,10 +83,13 @@ $workshop = 'E:\SteamLibrary\steamapps\workshop\content\2868840'
 
 | 场景 | 验证范围 |
 | --- | --- |
+| `DecisionHistory` | 双实例仅房主显示历史。在隔离资料中为双方注入相同的两层历史样例，进战斗由原版自动存档。实际点击按钮，检查队友选牌、事件、药水和房主购物、升级、变牌。客机用游戏控制台领取金币，房主再次打开确认新楼层置顶，快速 SL 后核对恢复到存档记录。 |
 | `Lobby` | 建房并让两端停在同一个组队选角界面。用 `-ShowWindows -HoldSeconds 30` 留出窗口检查时间。 |
 | `QuickSl` / `RejoinQuickSl` / `LargeRoomQuickSl` | 房主从暂停菜单触发两次回溯，第一次从第二回合返回第一回合。核对客机没有按钮，玩家、位置、手牌、遮罩、弹窗与继续出牌的校验。第二个场景先完成真实断线重连，第三个场景启用大房且关闭断线重连。 |
 | `QuickSlCancel` | 清除隔离测试客机的返回凭据，检查回溯取消后双方仍在原对局、动作恢复且遮罩已移除。 |
 | `QuickSlDisabled` | 客机关闭选项，确认房主按钮禁用并显示原因。 |
+| `RoomFeatures` | 用游戏网络服务和内存传输模拟 Steam 三人新局及读档。核对全员开启、原版房主或队友、单端关闭、迟到帧、原版响应无需额外等待与同席二次登记。另用两个中转实例检查设置保存、重启回读、按钮显隐及隐藏玩家是否从大厅清单和中转预览中排除。真实 Steam 好友邀请仍需多账号验证。 |
+| `TreasureFightDisabled` | 客机关闭手动猜拳，双方争抢同一遗物，核对原版随机结果、胜者和入账。 |
 | `LobbyReady` | 通过客机的原版按钮触发准备和取消准备，核对等待面板与两端玩家状态，停在选角。 |
 | `Card -Card <ID>` | 开局后通过原版网络控制台的 `card` 命令把指定牌加入手牌，验证两端看到新增卡牌，按新增的卡牌编号打出并比较实际 Checksum。 |
 | `ForcedEndTurn [-Card VOID_FORM]` | 通过相同控制台链路打出强制结束回合的牌，确认客机结束回合且两端都不能撤销。房主结束后，检查双方进入同一下一回合。 |

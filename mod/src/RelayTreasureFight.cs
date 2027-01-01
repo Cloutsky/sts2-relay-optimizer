@@ -82,7 +82,7 @@ internal sealed partial class RelayTreasureFight
             int ____roundIndex, ref Task __result)
         {
             if (__instance.TestSynchronizer != null || __instance.Id is not uint id ||
-                Run.NetService is not (NetHostGameService or NetClientGameService) ||
+                Run.NetService is not (NetHostGameService or NetClientGameService) || !Supports(Run.NetService.LocalVersion) ||
                 Run.DebugOnlyGetState() is not { CurrentRoom: TreasureRoom } run ||
                 Run.TreasureRoomRelicSynchronizer is not { CurrentRelics: not null } sync ||
                 run.Players.Count > RelayLargeRooms.Capacity || Round(sync) != ____roundIndex || !Run.NetService.IsConnected ||

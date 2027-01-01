@@ -17,6 +17,8 @@ $ErrorActionPreference = 'Stop'
 $builtInScenarios = @{
     QuickSlCancel = 'QuickSl.ps1'; RejoinQuickSl = 'QuickSl.ps1'
     QuickSl = 'QuickSl.ps1'; QuickSlDisabled = 'QuickSl.ps1'; LargeRoomQuickSl = 'QuickSl.ps1'
+    RoomFeatures = 'RoomFeatures.ps1'; TreasureFightDisabled = 'TreasureFight.ps1'
+    DecisionHistory = 'DecisionHistory.ps1'
     Lobby = 'Lobby.ps1'; LobbyReady = 'LobbyReady.ps1'; Card = 'Card.ps1'
     ForcedEndTurn = 'ForcedEndTurn.ps1'; PrivateRejoin = 'PrivateRejoin.ps1'
     FirstCard = 'FirstCard.ps1'; EndTurn = 'EndTurn.ps1'
@@ -42,7 +44,10 @@ $scenarioArguments = @{}
 if ($Card) { $scenarioArguments.Card = $Card }
 if ($Scenario -eq 'FourPlayerReturn') { $scenarioArguments.UseReturnMenu = $true }
 $clients = @('client')
-if ($Scenario -in @('TreasureFight', 'FourPlayerTreasureFight') -and !$DriverExtension) {
+if ($Scenario -in @('RoomFeatures', 'DecisionHistory') -and !$DriverExtension) {
+    $DriverExtension = Join-Path $PSScriptRoot "RejoinDriver/$Scenario.cs"
+}
+if ($Scenario -in @('TreasureFight', 'FourPlayerTreasureFight', 'TreasureFightDisabled') -and !$DriverExtension) {
     $DriverExtension = Join-Path $PSScriptRoot 'RejoinDriver/TreasureFight.cs'
 }
 if ($Scenario -in @('FourPlayerRejoin', 'FourPlayerReturn', 'FourPlayerTreasureFight')) { $clients += @('client2', 'client3') }
@@ -104,11 +109,17 @@ function Start-TestPeer([string]$Role) {
     $config = Join-Path $directory 'SlayTheSpire2/sts2_relay_optimizer'
     $settings = Join-Path $directory 'SlayTheSpire2/default/1'
     $null = New-Item -ItemType Directory -Path $config, $settings -Force
-    Write-Json (Join-Path $config 'config.json') @{
+    $relayConfig = Join-Path $config 'config.json'
+    $preferences = @{
         LargeRooms = $Role -eq 'host' -and $Scenario -in @('LargeRoomQuickSl', 'LargeRoomRejoin', 'LimitBreakRejoin', 'LargeRoomMismatch')
         QuickSlEnabled = $Scenario -ne 'QuickSlDisabled' -or $Role -eq 'host'
         Enabled = $true; ReconnectEnabled = $Scenario -ne 'LargeRoomQuickSl'; ServerHost = '127.0.0.1'
         ServerPort = $port; Nickname = "RelayTest-$Role"; ClientNetId = (900000000000000000L + $number).ToString()
+    }
+    if ($Scenario -eq 'TreasureFightDisabled' -and $Role -ne 'host') { $preferences.TreasureFightEnabled = $false }
+    if ($Scenario -eq 'DecisionHistory' -and $Role -eq 'client') { $preferences.ShowDecisionHistory = $false }
+    if ($Scenario -ne 'RoomFeatures' -or !(Test-Path -LiteralPath $relayConfig)) {
+        Write-Json $relayConfig $preferences
     }
     $settingsFile = Join-Path $settings 'settings.save'
     if (-not (Test-Path -LiteralPath $settingsFile)) {

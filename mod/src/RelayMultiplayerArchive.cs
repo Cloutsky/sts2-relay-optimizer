@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Reflection;
 using Godot;
 using HarmonyLib;
+using MegaCrit.Sts2.Core.Helpers;
 using MegaCrit.Sts2.Core.Entities.Save;
 using MegaCrit.Sts2.Core.Modding;
 using MegaCrit.Sts2.Core.Multiplayer;
@@ -52,7 +53,7 @@ internal static class RelayMultiplayerArchive
                store.FileExists(Path.Combine(RunHistorySaveManager.GetHistoryPath(profile, false), name));
     }
 
-    internal static IReadOnlyList<Entry> List()
+    internal static IReadOnlyList<Entry> List(bool preview = false)
     {
         ISaveStore store = Store;
         int profile = SaveManager.Instance.CurrentProfileId;
@@ -62,7 +63,10 @@ internal static class RelayMultiplayerArchive
             return [];
         }
 
-        long? activeId = ReadRaw(store, ExistingSlot(store, profile))?.StartTime;
+        string current = ExistingSlot(store, profile);
+        long? activeId = (ReadRaw(store, current) ?? ReadRaw(store, current + ".backup"))?.StartTime;
+        if (preview && activeId == null && HasFile(store, current))
+            throw new InvalidDataException("无法确认最新多人存档。");
         List<Entry> entries = [];
         foreach (string name in store.GetFilesInDirectory(directory))
         {
@@ -75,6 +79,7 @@ internal static class RelayMultiplayerArchive
             string path = Path.Combine(directory, name);
             if (IsFinished(store, profile, id))
             {
+                if (preview) continue;
                 // A previous interruption can leave a run file alongside its finalized history.
                 store.DeleteFile(path);
                 store.DeleteFile(path + ".abandon-counted");
@@ -82,6 +87,7 @@ internal static class RelayMultiplayerArchive
             }
             if (id == activeId)
             {
+                if (preview) continue;
                 // Resume can leave this filename behind if the process stopped after publishing the new current file.
                 store.DeleteFile(path);
                 continue;
@@ -91,9 +97,69 @@ internal static class RelayMultiplayerArchive
                 entries.Add(new Entry(path, run, store.GetLastModifiedTime(path),
                     store.FileExists(path + ".abandon-counted")));
             }
+            else if (preview) throw new InvalidDataException("无法读取历史存档。");
         }
         return entries.OrderByDescending(entry => entry.SavedAt)
             .ThenByDescending(entry => entry.Run.StartTime).ToArray();
+    }
+
+    internal sealed record DisablePlan(int Profile, long? Latest, long[] Losses);
+
+    internal static DisablePlan PreviewDisable()
+    {
+        int profile = SaveManager.Instance.CurrentProfileId;
+        string path = ExistingSlot(Store, profile);
+        var entries = List(preview: true);
+        long? latest = (ReadRaw(Store, path) ?? ReadRaw(Store, path + ".backup"))?.StartTime
+            ?? entries.FirstOrDefault(e => !e.AbandonPending)?.Run.StartTime;
+        return new DisablePlan(profile, latest, entries.Select(e => e.Run.StartTime)
+            .Where(id => id != latest).Order().ToArray());
+    }
+
+    internal static void Disable(DisablePlan confirmed)
+    {
+        if (!WriteLock.Wait(0)) throw new IOException("多人存档正在写入。");
+        try
+        {
+            var plan = PreviewDisable();
+            if (plan.Profile != confirmed.Profile || plan.Latest != confirmed.Latest ||
+                !plan.Losses.SequenceEqual(confirmed.Losses) || RunManager.Instance.IsInProgress)
+                throw new InvalidOperationException("多人存档已变化，请重新确认。");
+
+            // Validate every selected file before counting the first loss.
+            var pending = new List<(Entry Entry, SerializableRun Run)>();
+            foreach (var entry in List(preview: true).Where(e => plan.Losses.Contains(e.Run.StartTime)))
+            {
+                var run = LoadForHosting(entry, allowPendingAbandon: true);
+                if (run == null || run.StartTime != entry.Run.StartTime || run.StartTime == plan.Latest ||
+                    run.Players.Count < 2 || run.Players.All(p => p.NetId != PlatformUtil.GetLocalPlayerId(run.PlatformType)))
+                    throw new InvalidDataException("无法确认历史存档的本机席位。");
+                pending.Add((entry, run));
+            }
+            if (pending.Count != plan.Losses.Length) throw new IOException("历史存档已变化。");
+            PromoteLatestIfEmpty();
+            string activePath = ExistingSlot(Store, plan.Profile);
+            var active = ReadRaw(Store, activePath) ?? ReadRaw(Store, activePath + ".backup");
+            if (active?.StartTime != plan.Latest) throw new IOException("最新多人存档已变化。");
+            foreach (var (entry, run) in pending)
+            {
+                string? previous = SelectedArchive.Value;
+                SelectedArchive.Value = entry.Path;
+                try
+                {
+                    int streak = AscensionHelper.GetDreadStreak(run);
+                    if (!entry.AbandonPending && !SaveManager.Instance.UpdateProgressWithRunData(run, false).success)
+                        throw new IOException("写入失败统计未成功。");
+                    RunHistoryUtilities.CreateRunHistoryEntry(run, false, true, streak, run.PlatformType);
+                    if (!IsFinished(Store, plan.Profile, run.StartTime)) throw new IOException("弃局记录未保存。");
+                    SaveManager.Instance.DeleteCurrentMultiplayerRun();
+                    if (HasFile(Store, entry.Path)) throw new IOException("历史存档未清理。");
+                }
+                finally { SelectedArchive.Value = previous; }
+            }
+            RelayConfig.SetMultipleSaves(plan.Profile, false);
+        }
+        finally { WriteLock.Release(); }
     }
 
     private static SerializableRun? ReadRaw(ISaveStore store, string path) =>
@@ -197,7 +263,7 @@ internal static class RelayMultiplayerArchive
                 stream.Flush(flushToDisk: true);
             }
 
-            string? archive = displaced != null && displaced.StartTime != run.StartTime &&
+            string? archive = RelayConfig.MultipleSaves(profile) && displaced != null && displaced.StartTime != run.StartTime &&
                               !IsFinished(store, profile, displaced.StartTime)
                 ? GetArchivePath(profile, displaced.StartTime) : null;
             if (archive != null)
@@ -274,7 +340,7 @@ internal static class RelayMultiplayerArchive
         ISaveStore store = Store;
         int profile = SaveManager.Instance.CurrentProfileId;
         string destination = PreferredPath(profile);
-        if (HasFile(store, ExistingSlot(store, profile)) ||
+        if (!RelayConfig.MultipleSaves(profile) || HasFile(store, ExistingSlot(store, profile)) ||
             List().FirstOrDefault(entry => !entry.AbandonPending) is not { } newest)
         {
             return;
@@ -378,9 +444,9 @@ internal static class RelayMultiplayerArchive
             return true;
         }
 
-        private static void Postfix(string? __state)
+        private static void Postfix(string? __state, PostRunProgressUpdateResult __result)
         {
-            if (__state != null)
+            if (__state != null && __result.success)
             {
                 using FileStream marker = new(__state, FileMode.CreateNew, System.IO.FileAccess.Write, FileShare.None);
                 marker.Flush(flushToDisk: true);

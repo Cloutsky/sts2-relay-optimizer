@@ -9,6 +9,7 @@ using MegaCrit.Sts2.Core.Nodes.GodotExtensions;
 using MegaCrit.Sts2.Core.Nodes.Multiplayer;
 using MegaCrit.Sts2.Core.Nodes.Screens.MainMenu;
 using MegaCrit.Sts2.Core.Nodes.Screens.ScreenContext;
+using MegaCrit.Sts2.Core.Saves;
 
 namespace Sts2RelayOptimizer;
 
@@ -135,6 +136,23 @@ internal static class RelaySettingsUi
         form.AddThemeConstantOverride("separation", 10);
         scroll.AddChild(form);
 
+        void Section(string key)
+        {
+            if (form.GetChildCount() > 0) form.AddChild(MakeDivider());
+            Label heading = MakeLabel(key, Gold, 23);
+            heading.AutowrapMode = TextServer.AutowrapMode.Off;
+            form.AddChild(heading);
+        }
+
+        CheckButton Option(string key, bool enabled, string? help = null)
+        {
+            CheckButton toggle = MakeToggle(key, enabled);
+            form.AddChild(toggle);
+            form.AddChild(MakeLabel(help ?? key + ".help", Muted, 20));
+            return toggle;
+        }
+
+        Section("settings.connection");
         CheckButton relay = MakeToggle("settings.enable_relay", RelayConfig.Enabled);
         form.AddChild(relay);
 
@@ -168,7 +186,6 @@ internal static class RelaySettingsUi
         Button test = MakeButton("settings.test");
         diagnostics.AddChild(test);
 
-        form.AddChild(MakeDivider());
         LineEdit nickname = new()
         {
             Text = string.IsNullOrWhiteSpace(RelayConfig.ConfiguredNickname)
@@ -178,25 +195,22 @@ internal static class RelaySettingsUi
             MaxLength = 32
         };
         AddField(form, "settings.nickname_label", nickname);
-        form.AddChild(MakeDivider());
 
-        CheckButton reconnect = MakeToggle("settings.enable_rejoin", RelayConfig.ReconnectEnabled);
-        form.AddChild(reconnect);
-        form.AddChild(MakeLabel("settings.rejoin.help", Muted, 21));
-        form.AddChild(MakeDivider());
-        CheckButton largeRooms = MakeToggle("settings.large_rooms", RelayConfig.LargeRooms);
-        largeRooms.Disabled = !RelayLargeRooms.Available;
-        form.AddChild(largeRooms);
-        form.AddChild(MakeLabel(RelayLargeRooms.External ? "settings.large_rooms.external" :
-            "settings.large_rooms.help", Muted, 21));
+        CheckButton largeRooms = Option("settings.large_rooms", RelayConfig.LargeRooms,
+            RelayLargeRooms.External ? "settings.large_rooms.external" : null);
 
-        CheckButton settlementOrder = MakeToggle("settings.settlement_order", RelayConfig.ShowSettlementOrder);
-        form.AddChild(settlementOrder);
-        form.AddChild(MakeLabel("settings.settlement_order.help", Muted, 21));
-        form.AddChild(MakeDivider());
-        CheckButton quickSl = MakeToggle("settings.quick_sl", RelayConfig.QuickSlEnabled);
-        form.AddChild(quickSl);
-        form.AddChild(MakeLabel("settings.quick_sl.help", Muted, 21));
+        Section("settings.everyone");
+        CheckButton reconnect = Option("settings.enable_rejoin", RelayConfig.ReconnectEnabled, "settings.rejoin.help");
+        CheckButton treasure = Option("settings.treasure", RelayConfig.TreasureFightEnabled);
+        CheckButton quickSl = Option("settings.quick_sl", RelayConfig.QuickSlEnabled);
+
+        Section("settings.local");
+        int profile = SaveManager.Instance.CurrentProfileId;
+        CheckButton slots = Option("settings.slots", RelayConfig.MultipleSaves(profile));
+        CheckButton settlementOrder = Option("settings.settlement_order", RelayConfig.ShowSettlementOrder);
+        CheckButton decisions = Option("settings.decisions", RelayConfig.ShowDecisionHistory);
+        CheckButton modList = Option("settings.mod_list", RelayConfig.ShowModList);
+        CheckButton reminders = Option("settings.reminders", RelayConfig.LobbyReminders);
 
         frame.AddChild(MakeDivider());
         HBoxContainer footer = new() { Alignment = BoxContainer.AlignmentMode.End };
@@ -210,9 +224,85 @@ internal static class RelaySettingsUi
         Button close = MakeButton("settings.close");
         footer.AddChild(close);
         Button save = MakeButton("settings.save", primary: true);
+        save.Name = "RelaySaveSettings";
         footer.AddChild(save);
 
         CancellationTokenSource? activeTest = null;
+        NErrorPopup? warning = null;
+
+        void RefreshMultiplayerMenu()
+        {
+            if (NGame.Instance?.MainMenu?.SubmenuStack.Peek() is NMultiplayerSubmenu screen)
+            {
+                RelayMultiplayerHistoryMenu.Refresh(screen);
+                RelayReturnMenu.Refresh(screen);
+            }
+        }
+
+        void DismissWarning()
+        {
+            var popup = warning;
+            warning = null;
+            if (GodotObject.IsInstanceValid(popup))
+            {
+                popup!.Hide();
+                popup.QueueFree();
+            }
+            slots.SetPressedNoSignal(RelayConfig.MultipleSaves(profile));
+            center.Show();
+            slots.GrabFocus();
+        }
+
+        slots.Toggled += enabled =>
+        {
+            if (enabled || !RelayConfig.MultipleSaves(profile) || warning != null) return;
+            slots.SetPressedNoSignal(true);
+            saveError.Text = string.Empty;
+            try
+            {
+                var plan = RelayMultiplayerArchive.PreviewDisable();
+                if (plan.Profile != profile) throw new InvalidOperationException("游戏资料已切换。");
+                var popup = NErrorPopup.Create(RelayText.Get("settings.slots.warning"),
+                    RelayText.Get("settings.slots.body", plan.Losses.Length), false)
+                    ?? throw new InvalidOperationException("无法打开存档警告。");
+                warning = popup;
+                center.Hide();
+                modal.AddChild(popup);
+                // The native OK handler would close the entire settings modal.
+                var dialog = popup.GetNode<NVerticalPopup>("VerticalPopup");
+                dialog.DisconnectSignals();
+                dialog.NoButton.Show();
+                dialog.NoButton.IsYes = false;
+                dialog.NoButton.SetText(RelayText.Get("settings.close"));
+                dialog.YesButton.SetText(RelayText.Get("settings.slots.confirm"));
+                dialog.NoButton.Connect(NClickableControl.SignalName.Released, Callable.From<NButton>(_ =>
+                {
+                    if (warning == popup) DismissWarning();
+                }));
+                dialog.YesButton.Connect(NClickableControl.SignalName.Released, Callable.From<NButton>(_ =>
+                {
+                    if (warning != popup || modals.OpenModal != modal || !popup.IsVisibleInTree()) return;
+                    try
+                    {
+                        RelayMultiplayerArchive.Disable(plan);
+                        RefreshMultiplayerMenu();
+                    }
+                    catch (Exception error)
+                    {
+                        RelayLog.Warn($"关闭多人存档位失败：{error.Message}");
+                        saveError.Text = RelayText.Get("settings.slots.failed");
+                    }
+                    finally { DismissWarning(); }
+                }));
+                dialog.NoButton.GrabFocus();
+            }
+            catch (Exception error)
+            {
+                DismissWarning();
+                RelayLog.Warn($"检查多人存档失败：{error.Message}");
+                saveError.Text = RelayText.Get("settings.slots.failed");
+            }
+        };
 
         void CancelTest()
         {
@@ -223,6 +313,11 @@ internal static class RelaySettingsUi
 
         void Close()
         {
+            if (warning != null)
+            {
+                DismissWarning();
+                return;
+            }
             CancelTest();
             modals.ClearIfOpen(modal);
             if (GodotObject.IsInstanceValid(entry) && entry.IsVisibleInTree())
@@ -233,17 +328,16 @@ internal static class RelaySettingsUi
 
         void UpdateFocusOrder()
         {
-            Control[] controls = relay.ButtonPressed
-                ? activeTest == null
-                    ? [relay, host, port.GetLineEdit(), test, nickname, reconnect, settlementOrder, quickSl, close, save]
-                    : [relay, host, port.GetLineEdit(), nickname, reconnect, settlementOrder, quickSl, close, save]
-                : [relay, nickname, reconnect, settlementOrder, quickSl, close, save];
-            if (!largeRooms.Disabled)
+            List<Control> focus = [relay];
+            if (relay.ButtonPressed)
             {
-                List<Control> focus = controls.ToList();
-                focus.Insert(focus.IndexOf(settlementOrder), largeRooms);
-                controls = focus.ToArray();
+                focus.AddRange([host, port.GetLineEdit()]);
+                if (!test.Disabled) focus.Add(test);
             }
+            focus.Add(nickname);
+            if (!largeRooms.Disabled) focus.Add(largeRooms);
+            focus.AddRange([reconnect, treasure, quickSl, slots, settlementOrder, decisions, modList, reminders, close, save]);
+            Control[] controls = focus.ToArray();
             for (int index = 0; index < controls.Length; index++)
             {
                 Control current = controls[index];
@@ -320,10 +414,11 @@ internal static class RelaySettingsUi
         test.Pressed += () => _ = TaskHelper.RunSafely(TestConnectionAsync());
         save.Pressed += () =>
         {
+            if (warning != null || SaveManager.Instance.CurrentProfileId != profile) return;
             port.Apply();
             string server = host.Text.Trim();
             int serverPort = (int)port.Value;
-            if ((relay.ButtonPressed || server.Length > 0) &&
+            if (relay.ButtonPressed &&
                 !RelayConfig.TryNormalizeEndpoint(
                     server, serverPort, out server, out serverPort, out string endpointError))
             {
@@ -339,8 +434,27 @@ internal static class RelaySettingsUi
                 return;
             }
 
-            RelayConfig.Save(relay.ButtonPressed, reconnect.ButtonPressed, settlementOrder.ButtonPressed,
-                largeRooms.ButtonPressed, quickSl.ButtonPressed, server, serverPort, localName);
+            try
+            {
+                if (slots.ButtonPressed) RelayConfig.SetMultipleSaves(profile, true);
+            }
+            catch (IOException)
+            {
+                saveError.Text = RelayText.Get("settings.slots.failed");
+                return;
+            }
+            RelayConfig.Save(
+                enabled: relay.ButtonPressed,
+                reconnectEnabled: reconnect.ButtonPressed,
+                showSettlementOrder: settlementOrder.ButtonPressed,
+                showDecisionHistory: decisions.ButtonPressed,
+                largeRooms: largeRooms.ButtonPressed,
+                quickSlEnabled: quickSl.ButtonPressed,
+                treasureFightEnabled: treasure.ButtonPressed,
+                showModList: modList.ButtonPressed,
+                lobbyReminders: reminders.ButtonPressed,
+                serverHost: server, serverPort: serverPort, nickname: localName);
+            RefreshMultiplayerMenu();
             Close();
         };
 
@@ -360,8 +474,8 @@ internal static class RelaySettingsUi
         void FitToWindow()
         {
             Vector2 size = viewport.GetVisibleRect().Size;
-            panel.CustomMinimumSize = new Vector2(Mathf.Clamp(size.X - 36, 0, 810), 0);
-            scroll.CustomMinimumSize = new Vector2(0, Mathf.Clamp(size.Y - 210, 0, 458));
+            panel.CustomMinimumSize = new Vector2(Mathf.Clamp(size.X - 48, 0, 980), 0);
+            scroll.CustomMinimumSize = new Vector2(0, Mathf.Clamp(size.Y - 228, 0, 720));
         }
 
         viewport.SizeChanged += FitToWindow;
@@ -420,6 +534,7 @@ internal static class RelaySettingsUi
     {
         CheckButton toggle = new()
         {
+            Name = key.Replace('.', '_'),
             Text = RelayText.Get(key),
             ButtonPressed = enabled
         };

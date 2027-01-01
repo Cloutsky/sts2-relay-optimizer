@@ -11,8 +11,13 @@ internal sealed class RelayConfigData
     public bool Enabled { get; set; }
     public bool ReconnectEnabled { get; set; }
     public bool QuickSlEnabled { get; set; } = true;
+    public bool TreasureFightEnabled { get; set; } = true;
+    public bool ShowModList { get; set; } = true;
+    public bool LobbyReminders { get; set; } = true;
     public bool LargeRooms { get; set; }
     public bool ShowSettlementOrder { get; set; } = true;
+    public bool ShowDecisionHistory { get; set; } = true;
+    public HashSet<int> SingleSlotProfiles { get; set; } = [];
     public string ServerHost { get; set; } = string.Empty;
     public int ServerPort { get; set; } = 39000;
     public string Nickname { get; set; } = string.Empty;
@@ -67,10 +72,33 @@ internal static class RelayConfig
     }
 
     public static bool QuickSlEnabled { get { lock (Sync) return _data.QuickSlEnabled; } }
+    public static bool TreasureFightEnabled { get { lock (Sync) return _data.TreasureFightEnabled; } }
+    public static bool ShowModList { get { lock (Sync) return _data.ShowModList; } }
+    public static bool LobbyReminders { get { lock (Sync) return _data.LobbyReminders; } }
 
     public static bool LargeRooms
     {
         get { lock (Sync) return _data.LargeRooms; }
+    }
+
+    public static bool ShowDecisionHistory { get { lock (Sync) return _data.ShowDecisionHistory; } }
+
+    internal static bool MultipleSaves(int profile)
+    {
+        lock (Sync) return !_data.SingleSlotProfiles.Contains(profile);
+    }
+
+    internal static void SetMultipleSaves(int profile, bool enabled)
+    {
+        lock (Sync)
+        {
+            var profiles = _data.SingleSlotProfiles;
+            bool changed = enabled ? profiles.Remove(profile) : profiles.Add(profile);
+            if (!changed || SaveUnsafe()) return;
+            if (enabled) profiles.Add(profile);
+            else profiles.Remove(profile);
+            throw new IOException("无法保存多人存档设置。");
+        }
     }
 
     public static bool ShowSettlementOrder
@@ -167,8 +195,12 @@ internal static class RelayConfig
         bool enabled,
         bool reconnectEnabled,
         bool showSettlementOrder,
+        bool showDecisionHistory,
         bool largeRooms,
         bool quickSlEnabled,
+        bool treasureFightEnabled,
+        bool showModList,
+        bool lobbyReminders,
         string serverHost,
         int serverPort,
         string nickname)
@@ -178,8 +210,12 @@ internal static class RelayConfig
             _data.Enabled = enabled;
             _data.ReconnectEnabled = reconnectEnabled;
             _data.ShowSettlementOrder = showSettlementOrder;
+            _data.ShowDecisionHistory = showDecisionHistory;
             _data.LargeRooms = largeRooms;
             _data.QuickSlEnabled = quickSlEnabled;
+            _data.TreasureFightEnabled = treasureFightEnabled;
+            _data.ShowModList = showModList;
+            _data.LobbyReminders = lobbyReminders;
             if (TryNormalizeEndpoint(
                     serverHost,
                     Math.Clamp(serverPort, 1, 65535),
@@ -348,6 +384,7 @@ internal static class RelayConfig
 
     private static void NormalizeUnsafe()
     {
+        _data.SingleSlotProfiles ??= [];
         if (TryNormalizeEndpoint(
                 _data.ServerHost,
                 _data.ServerPort,
@@ -361,7 +398,7 @@ internal static class RelayConfig
         _data.Nickname = SanitizeNickname(_data.Nickname);
     }
 
-    private static void SaveUnsafe()
+    private static bool SaveUnsafe()
     {
         try
         {
@@ -372,10 +409,12 @@ internal static class RelayConfig
                 temporary,
                 JsonSerializer.Serialize(_data, new JsonSerializerOptions { WriteIndented = true }));
             File.Move(temporary, _path, overwrite: true);
+            return true;
         }
         catch (Exception error)
         {
             RelayLog.Error($"保存配置失败：{error.Message}");
+            return false;
         }
     }
 

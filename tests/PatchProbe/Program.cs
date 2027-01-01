@@ -194,6 +194,7 @@ try
     object? originalTurnState =
         combatTurnStateField.GetValue(combatManager);
     bool liveDeadEndTurnStateSynchronized;
+    bool vanillaForcedEnd = true;
     try
     {
         object combatState = Activator.CreateInstance(
@@ -221,6 +222,40 @@ try
         combatTurnStateType.GetProperty("IsInProgress")!
             .SetValue(turnState, true);
         combatTurnStateField.SetValue(combatManager, turnState);
+
+        // An unmodified remote never enqueues the relay's extra end-turn action.
+        // Both Steam roles must accept the immediate native signal without marking other players.
+        var manager = runManagerType.GetProperty("Instance")!.GetValue(null);
+        var net = runManagerType.GetProperty("NetService")!;
+        var previousNet = net.GetValue(manager);
+        try
+        {
+            foreach (string role in new[] { "Host", "Client" })
+            {
+                var serviceType = game.GetType($"MegaCrit.Sts2.Core.Multiplayer.Net{role}GameService", true)!;
+                object service = RuntimeHelpers.GetUninitializedObject(serviceType);
+                var platform = serviceType.GetProperty("Platform")!;
+                platform.SetValue(service, Enum.Parse(platform.PropertyType, "Steam"));
+                net.SetValue(manager, service);
+                var playerState = playerType.GetProperty("PlayerCombatState")!;
+                var combatPlayer = RuntimeHelpers.GetUninitializedObject(playerState.PropertyType);
+                playerState.PropertyType.GetProperty("TurnNumber")!.SetValue(combatPlayer, 1);
+                playerState.SetValue(alivePlayer, combatPlayer);
+                playerCmdType.GetMethod("EndTurn")!.Invoke(null, [alivePlayer, false, null]);
+                foreach (string fieldName in new[] { "PlayersReadyToEndTurn", "PlayersThatCannotUnEndTurn" })
+                {
+                    var set = combatTurnStateType.GetProperty(fieldName)!.GetValue(turnState);
+                    vanillaForcedEnd &= (bool)containsPlayer.Invoke(set, [alivePlayer])! &&
+                        !(bool)containsPlayer.Invoke(set, [firstDeadPlayer])!;
+                    playerSetType.GetMethod("Clear")!.Invoke(set, null);
+                }
+            }
+        }
+        finally
+        {
+            net.SetValue(manager, previousNet);
+            playerType.GetProperty("PlayerCombatState")!.SetValue(alivePlayer, null);
+        }
 
         MethodInfo synchronizeDeadPlayers =
             forcedTurnEndStateType.GetMethod(
@@ -2319,7 +2354,7 @@ try
     Console.WriteLine(
         $"PASS: mod assembly loaded against sts2 {game.GetName().Version}; " +
         $"target methods patched={patchedMethods.Length}; " +
-        $"forced-end-turn={forcedEndTurnPatched}; " +
+        $"forced-end-turn={forcedEndTurnPatched}; vanilla-forced-end={vanillaForcedEnd}; " +
         $"end-turn-state={endTurnStatePatched}; " +
         $"dead-end-turn-sync={deadEndTurnStateSynchronized && liveDeadEndTurnStateSynchronized}; " +
         $"running-join={runningJoinPatched}; " +
@@ -2385,7 +2420,7 @@ try
         $"peer-connection-id={peerConnectionIdSupported}; " +
         $"lobby-reminder-screens={lobbyReminderScreensPatched}");
     return patchedMethods.Length > 0 &&
-        forcedEndTurnPatched &&
+        forcedEndTurnPatched && vanillaForcedEnd &&
         endTurnStatePatched &&
         deadEndTurnStateSynchronized &&
         liveDeadEndTurnStateSynchronized &&

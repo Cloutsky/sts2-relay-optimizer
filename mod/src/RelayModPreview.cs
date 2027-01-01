@@ -34,7 +34,7 @@ internal sealed class RelayModPreview(NJoinFriendScreen screen, ulong localId)
             {
                 previous.Close();
             }
-            if (endpointReady == null || !GodotObject.IsInstanceValid(screen) || !screen.IsInsideTree())
+            if (!RelayConfig.ShowModList || endpointReady == null || !GodotObject.IsInstanceValid(screen) || !screen.IsInsideTree())
             {
                 return;
             }
@@ -106,7 +106,7 @@ internal sealed class RelayModPreview(NJoinFriendScreen screen, ulong localId)
 
     private async Task OpenAsync(RelayLobbyEndpoint endpoint)
     {
-        if (!IsCurrent || !screen.IsVisibleInTree() || GodotObject.IsInstanceValid(_modal))
+        if (!RelayConfig.ShowModList || !IsCurrent || !screen.IsVisibleInTree() || GodotObject.IsInstanceValid(_modal))
         {
             return;
         }

@@ -20,6 +20,7 @@ using MegaCrit.Sts2.Core.Nodes.Screens.CustomRun;
 using MegaCrit.Sts2.Core.Nodes.Screens.DailyRun;
 using MegaCrit.Sts2.Core.Nodes.Screens.Dread;
 using MegaCrit.Sts2.Core.Nodes.Screens.MainMenu;
+using MegaCrit.Sts2.Core.Platform;
 using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.Saves;
@@ -150,21 +151,7 @@ internal static class RelayRunningJoin
             attempt.Token.ThrowIfCancellationRequested();
             onReturnCommit?.Invoke();
             committed = true;
-            uint restoredChecksum = await RestoreRunAsync(
-                joinFlow.NetService,
-                response,
-                resumeMessage);
-            joinFlow.NetService.SendMessage(new RelayRunResumeReadyMessage
-            {
-                runStartTime = response.serializableRun.StartTime,
-                success = true,
-                checksum = restoredChecksum,
-                detail = string.Empty,
-                turnControlFingerprint = CombatManager.Instance.IsInProgress
-                    ? RelayStateRestorer.GetRecoveryTurnControlFingerprint(resumeMessage.mapResumeMode)
-                    : resumeMessage.turnControlFingerprint,
-                roomStateFingerprint = RelayStateRestorer.CaptureRestoredRoomFingerprint(resumeMessage)
-            });
+            await RestoreAndConfirmAsync(joinFlow.NetService, response, resumeMessage);
             readySent = true;
             return true;
         }
@@ -377,6 +364,70 @@ internal static class RelayRunningJoin
         }
     }
 
+    // Steam keeps the game's JoinGameAsync, including its normal lobby screens and errors.
+    // Only a returning seat in a negotiated run needs extra work inside the native update loop.
+    [HarmonyPatch(typeof(JoinFlow), "AttemptRejoin")]
+    private static class SteamRejoin
+    {
+        private static void Prefix(JoinFlow __instance, out RelayRunResumeSubscription? __state) =>
+            __state = __instance.NetService.Platform == PlatformType.Steam &&
+                RelayRoomFeatures.CanRecover(__instance.NetService)
+                ? RelayRejoinCoordinator.PrepareClient(__instance.NetService) : null;
+
+        private static void Postfix(JoinFlow __instance, RelayRunResumeSubscription? __state,
+            ref Task<ClientRejoinResponseMessage> __result)
+        {
+            if (__state != null) __result = ResumeAsync(__instance, __state, __result);
+        }
+
+        private static async Task<ClientRejoinResponseMessage> ResumeAsync(JoinFlow flow,
+            RelayRunResumeSubscription resume, Task<ClientRejoinResponseMessage> native)
+        {
+            using (resume)
+            {
+                try
+                {
+                    var token = flow.CancelToken.Token;
+                    var response = await native.WaitAsync(JoinTimeout, token);
+                    var message = await resume.WaitAsync(TimeSpan.FromSeconds(15)).WaitAsync(token);
+                    if (!flow.NetService.IsConnected) throw new OperationCanceledException();
+                    await RestoreAndConfirmAsync(flow.NetService, response, message);
+                    Restored.Add(flow, new object());
+                    return response;
+                }
+                catch (Exception error)
+                {
+                    if (!RunManager.Instance.IsInProgress || ReferenceEquals(RunManager.Instance.NetService, flow.NetService))
+                        RelayRejoinPause.Reset();
+                    if (error is OperationCanceledException or ClientConnectionFailedException) throw;
+                    RelayLog.Warn($"Steam 重连失败：{error.Message}");
+                    throw new ClientConnectionFailedException(error.Message,
+                        new NetErrorInfo(NetError.TryAgainLater, selfInitiated: false));
+                }
+            }
+        }
+    }
+
+    private static readonly ConditionalWeakTable<JoinFlow, object> Restored = new();
+    internal static bool ConsumeRestored(JoinFlow flow) => Restored.Remove(flow);
+
+    private static async Task RestoreAndConfirmAsync(INetClientGameService service,
+        ClientRejoinResponseMessage response, RelayRunResumeMessage resumeMessage)
+    {
+        uint checksum = await RestoreRunAsync(service, response, resumeMessage);
+        service.SendMessage(new RelayRunResumeReadyMessage
+        {
+            runStartTime = response.serializableRun.StartTime,
+            success = true,
+            checksum = checksum,
+            detail = string.Empty,
+            turnControlFingerprint = CombatManager.Instance.IsInProgress
+                ? RelayStateRestorer.GetRecoveryTurnControlFingerprint(resumeMessage.mapResumeMode)
+                : resumeMessage.turnControlFingerprint,
+            roomStateFingerprint = RelayStateRestorer.CaptureRestoredRoomFingerprint(resumeMessage)
+        });
+    }
+
     private static async Task<uint> RestoreRunAsync(
         INetClientGameService netService,
         ClientRejoinResponseMessage response,
@@ -574,10 +625,7 @@ internal static class RelayRunningJoinPatches
             IClientConnectionInitializer connInitializer,
             ref Task __result)
         {
-            bool relayJoin = connInitializer is RelayClientInitializer;
-            bool steamJoin = RelayRejoinPolicy.Enabled &&
-                connInitializer is SteamClientConnectionInitializer;
-            if (!relayJoin && !steamJoin)
+            if (connInitializer is not RelayClientInitializer relay)
             {
                 return true;
             }
@@ -585,8 +633,7 @@ internal static class RelayRunningJoinPatches
             __result = RelayRunningJoin.JoinAsync(
                 __instance,
                 connInitializer,
-                allowRunning: steamJoin ||
-                              RelayRejoinPolicy.Enabled && connInitializer is RelayClientInitializer { IsRejoin: true });
+                allowRunning: RelayRejoinPolicy.Enabled && relay.IsRejoin);
             return false;
         }
     }
@@ -596,7 +643,7 @@ internal static class RelayRunningJoinPatches
     {
         private static void Postfix(ref ClientRejoinResponseMessage __result)
         {
-            if (!RelayRejoinPolicy.Enabled)
+            if (!RelayRoomFeatures.CanRecoverRun)
             {
                 return;
             }

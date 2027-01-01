@@ -52,7 +52,7 @@ internal sealed partial class WebRelayServer
         public bool Started { get; set; }
         public uint NextClientId { get; set; } = 1;
         public List<ClientState> Clients { get; } = new();
-        public LobbyMember HostLobbyMember { get; } = new();
+        public LobbyMember HostLobbyMember { get; init; } = new();
         public bool ReconnectEnabled =>
             HostReconnectEnabled &&
             Clients.All(client => client.ReconnectEnabled && client.FeatureVersion == FeatureVersion);
@@ -74,7 +74,7 @@ internal sealed partial class WebRelayServer
         public DateTime OfflineSince { get; set; } = DateTime.UtcNow;
         public ControlSession? Control { get; set; }
         public DataSession? Data { get; set; }
-        public LobbyMember LobbyMember { get; } = new();
+        public LobbyMember LobbyMember { get; init; } = new();
     }
 
     private readonly ServerConfigData _config;
@@ -971,6 +971,7 @@ internal sealed partial class WebRelayServer
                 ReturnAvailabilitySupported = ReadBool(request, "returnAvailability"),
                 RoomName = SanitizeName(ReadString(request, "roomName")),
                 HostName = nickname,
+                HostLobbyMember = new() { HideModList = ReadBool(request, "hideModList") },
                 MaxPlayers = Math.Clamp(ReadInt(request, "maxPlayers", 4), 2, 16),
                 ModVersion = ReadString(request, "modVersion"),
                 FeatureVersion = ReadString(request, "featureVersion"),
@@ -1076,6 +1077,7 @@ internal sealed partial class WebRelayServer
             {
                 return Error("无法返回原房间", "rejoin_denied");
             }
+            bool hideModList = ReadBool(request, "hideModList");
             DateTime now = DateTime.UtcNow;
             ClientState? seat = room.Clients.Find(candidate => candidate.NetId == netId);
             if (joinRequestId != Guid.Empty &&
@@ -1085,6 +1087,7 @@ internal sealed partial class WebRelayServer
                 seat.Control != null &&
                 seat.Name == nickname &&
                 seat.ReconnectEnabled == reconnectEnabled &&
+                seat.LobbyMember.HideModList == hideModList &&
                 pending.PreviousRejoinToken == rejoinToken &&
                 ClientReservationActive(room, seat, now))
             {
@@ -1132,6 +1135,7 @@ internal sealed partial class WebRelayServer
                     ClientToken = NewToken(32),
                     RejoinToken = NewToken(32),
                     ReconnectEnabled = reconnectEnabled,
+                    LobbyMember = new() { HideModList = hideModList },
                     FeatureVersion = ReadString(request, "featureVersion")
                 };
                 int index = room.Clients.IndexOf(existing);
@@ -1148,6 +1152,7 @@ internal sealed partial class WebRelayServer
                     ClientToken = NewToken(32),
                     RejoinToken = NewToken(32),
                     ReconnectEnabled = reconnectEnabled,
+                    LobbyMember = new() { HideModList = hideModList },
                     FeatureVersion = ReadString(request, "featureVersion")
                 };
                 room.Clients.Add(client);

@@ -4,6 +4,8 @@
 
 | 症状或功能 | 先定位 | 最小验证与后续证据 |
 | --- | --- | --- |
+| 关闭额外多人存档位的警告与判负 | `RelaySettingsUi` 的存档开关、`RelayMultiplayerArchive.PreviewDisable / Disable`、`ArchivedLossPatch` 与 `RelayConfig.MultipleSaves`。 | 仅在隔离资料测试取消、确认与失败重试。核对最新档、弃局历史、失败统计、菜单显隐与资料切换。 |
+| 角色列表下的历史按钮、楼层顺序、记录重复或 SL 回滚 | `RelayDecisionHistoryUi.Attach / Populate` 挂载按钮、显示弹窗，`RelayDecisionHistory.Read / Describe` 从原版 `RunState.MapPointHistory` 汇总。 | 双实例运行 `DecisionHistory`，检查本地开关、队友奖励和快速 SL 前后的楼层。 |
 | 快速 SL 灰色、卡在读档或自动准备 | `RelayQuickSl.DisabledReason / ExecuteAsync / ReloadHostAsync / ReturnGuestAsync`，菜单见 `RelayQuickSlUi.cs`。检查 `return_room_status`、房主关闭完成与原席位集合。 | `QuickSl`、`QuickSlDisabled`、`RejoinQuickSl`、`LargeRoomQuickSl`。 |
 | 看不到房间、满员、列表里还能加入已开局房间 | `mod/src/RelayJoinScreen.cs` → `ShowRoomsAsync`，`RelayApi.ListRoomsAsync` → `server/WebRelayServer.cs` 的 `ListRooms`、`BuildRoomSummary`。 | `pwsh -File tests/Verify.ps1`。显示或 Steam 回退问题再跑客户端探针并检查原版菜单。 |
 | 扩容停在 4 或 8 人、席位重复、篝火或宝箱缺位置 | `RelayLargeRooms.ConfigureHost` → `WebRelayServer.CreateRoomAsync`。检查 `AcceptPeer`、`SelectReader`、`RewriteLobbyWidth` 和 `RelayLargeRoomLayout`。原扩容模组启用时检查 `SteamHostToRelayPatch` 顺序。 | `-Suite All` 验证中继 16 席和补丁。内置用 `LargeRoomRejoin`，读档用 `LargeRoomLoad`，同装用 `LimitBreakRejoin`，混装用 `LargeRoomMismatch`，普通房用 `FourPlayerRejoin`。 |
@@ -40,6 +42,7 @@
 | 强制结束回合、死人或离线玩家卡回合 | `ForcedTurnEndCompatibility.cs` → `SynchronizeForcedEndTurnPatch`；`RelayRejoinCoordinator.TryCompleteOfflineReadySignals`；`RelayStateRestorer.CompletePendingEndTurnSignalIfReady`。 | 客户端探针。卡牌强制结束回合用 `-Scenario ForcedEndTurn -Card VOID_FORM`，死亡或断线按相应触发条件推进。 |
 | 存档读错角色、通关统计归属、昵称串房 | `RelaySaveSlots` 负责槽位接管；`RelaySaveIdentity.PrepareForLocalPersistence / ResolveHistoryIdentity` 负责本机进度和历史。界面名从 `RelayRoomCatalog` 查，游戏会话名从 `RelayNameDirectory` 查。 | 客户端探针，按症状加载旧 Steam 存档或客机结算。验证角色、统计、历史昵称。 |
 | 多人历史入口、切换或删除后读错存档 | 多人菜单右下角入口由 `RelayMultiplayerHistoryMenu.AddHistoryButton` 创建。存档操作看 `RelayMultiplayerArchive.SaveLatestAsync / PromoteLatestIfEmpty` 和 `RelayMultiplayerHistoryMenu.ActAsync`。 | 在隔离资料下从右下角打开历史列表，检查新局保存、历史读档、原版弃局并计负，以及禁用模组后加载最新存档。 |
+| Steam 混装、强制结束回合、重连开关与设置保存 | `RelayRoomFeatures.Advertise / BeforeLaunch / Receive / ReturningPeer`、`RelayRunningJoin.SteamRejoin`。本地按钮见 `RelaySettingsUi`、`RelayLobbyTools`。 | 客户端探针 `vanilla-forced-end`，双实例 `RoomFeatures`、`TreasureFightDisabled`。Steam 实机互换房主，检查原版玩家强制结束和二次重连。 |
 | Steam 路径、好友分组、设置和本地化 | `RelayPatches.ResolveHostPlatform / ShouldSuppressFastMp`、`RelayGameTransport.GetRawLobbyIdentifier`、`RelaySettingsUi`、`RelayText`、`RelayApi.TestServerAsync`。 | 客户端探针，再按涉及场景验证 Steam/中转分流或菜单显示。字体见 [本地化](LOCALIZATION.md)。 |
 | 储君出牌后只有一端延迟、漏结算或状态分叉 | `RegentFxCompatibility.UseOriginalMultiplayerEffects`。RegentFX 0.5.4 有只在卡牌持有者本机运行的卡牌和伤害替换。兼容补丁在多人 Run 中关闭该模组的卡牌与能力特效开关。 | 双实例只给一端装 RegentFX，使用储君卡牌，检查双方原版牌效和 Checksum。 |
 | 包版本、构建、发布范围 | `VERSION`、`SERVER_VERSION`、`CLIENT_VERSION`、`RelayBuildInfo`、`scripts/build.ps1` 和 `scripts/release-update.ps1`。 | 普通修改用测试入口；确认发布计划时用 [发布脚本 Dry Run](DEVELOPMENT.md#6-一键提交与发布)。 |

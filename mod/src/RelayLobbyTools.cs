@@ -214,6 +214,7 @@ internal sealed class RelayLobbyTools
     {
         Button modsButton = CreateLobbyButton(reminder: false);
         modsButton.Name = "RelayMods";
+        modsButton.Visible = RelayConfig.ShowModList;
         _controls.AddChild(modsButton);
         modsButton.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.BottomLeft);
         modsButton.OffsetLeft = 38;
@@ -224,6 +225,7 @@ internal sealed class RelayLobbyTools
 
         Button remindButton = CreateLobbyButton(reminder: true);
         remindButton.Name = "RelayRemind";
+        remindButton.Visible = RelayConfig.LobbyReminders;
         _controls.AddChild(remindButton);
         remindButton.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.BottomRight);
         remindButton.OffsetLeft = -188;
@@ -293,7 +295,7 @@ internal sealed class RelayLobbyTools
         switch (kind)
         {
             case RelayLobbyChannel.Reminder:
-                PlayReminder();
+                if (RelayConfig.LobbyReminders) PlayReminder();
                 if (_service is NetHostGameService)
                 {
                     _channel.Send(RelayLobbyChannel.Reminder, except: senderId);
@@ -316,7 +318,8 @@ internal sealed class RelayLobbyTools
                     }
                 }
                 _manifestAcknowledged = _manifests.TryGetValue(_service.NetId, out JsonObject? local) &&
-                                        local["mods"] is JsonArray;
+                    (_manifest != null ? local["mods"] is JsonArray :
+                        GetName(local, _service.NetId) == RelayConfig.EffectiveNickname);
                 UpdateRoster(publish: false);
                 break;
         }
@@ -400,7 +403,7 @@ internal sealed class RelayLobbyTools
             _channel.Send(RelayLobbyChannel.Roster, roster);
             _lastBroadcast = snapshot;
         }
-        else if (_service is NetClientGameService && publish && _manifest != null && !_manifestAcknowledged)
+        else if (_service is NetClientGameService && publish && !_manifestAcknowledged)
         {
             _channel.Send(RelayLobbyChannel.Manifest, local);
         }
@@ -550,6 +553,11 @@ internal sealed class RelayLobbyTools
 
     internal static JsonArray? BuildLocalManifest()
     {
+        if (!RelayConfig.ShowModList)
+        {
+            return null;
+        }
+
         try
         {
             return CollectLocalMods();
@@ -606,7 +614,7 @@ internal sealed class RelayLobbyTools
     }
 
     internal static NGenericPopup? OpenComparison(
-        Action<VBoxContainer> populate, Action closeList, string titleKey = "lobby.mods")
+        Action<VBoxContainer> populate, Action closeList, string titleKey = "lobby.mods", bool fitContent = false)
     {
         if (NModalContainer.Instance is not { OpenModal: null } container ||
             NGenericPopup.Create() is not { } modal)
@@ -615,7 +623,7 @@ internal sealed class RelayLobbyTools
         }
         try
         {
-            PopulateComparison(container, modal, populate, closeList, titleKey);
+            PopulateComparison(container, modal, populate, closeList, titleKey, fitContent);
             return modal;
         }
         catch (Exception error)
@@ -636,7 +644,7 @@ internal sealed class RelayLobbyTools
 
     private static void PopulateComparison(
         NModalContainer container, NGenericPopup modal,
-        Action<VBoxContainer> populate, Action closeList, string titleKey)
+        Action<VBoxContainer> populate, Action closeList, string titleKey, bool fitContent)
     {
         modal.GetNode<NVerticalPopup>("VerticalPopup").Hide();
         modal.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect);
@@ -673,7 +681,10 @@ internal sealed class RelayLobbyTools
         {
             Vector2 size = viewport.GetVisibleRect().Size;
             panel.CustomMinimumSize = new Vector2(Mathf.Clamp(size.X - 60, 0, 1180), 0);
-            scroll.CustomMinimumSize = new Vector2(0, Mathf.Clamp(size.Y - 220, 0, 660));
+            float height = Mathf.Clamp(size.Y - 220, 0, 660);
+            if (fitContent)
+                height = Mathf.Min(height, Mathf.Max(90, rows.GetCombinedMinimumSize().Y + 6));
+            scroll.CustomMinimumSize = new Vector2(0, height);
         }
         Resize();
         NHotkeyManager? hotkeys = NHotkeyManager.Instance;
@@ -688,6 +699,7 @@ internal sealed class RelayLobbyTools
             closeList();
         };
         viewport.SizeChanged += Resize;
+        if (fitContent) rows.MinimumSizeChanged += Resize;
         hotkeys?.PushHotkeyReleasedBinding(MegaInput.cancel, modal, Close);
         hotkeys?.PushHotkeyReleasedBinding(MegaInput.pauseAndBack, modal, Close);
         close.GrabFocus();
@@ -697,24 +709,26 @@ internal sealed class RelayLobbyTools
     internal static void RenderModDifferences(VBoxContainer rows, JsonElement roster)
     {
         ClearRows(rows);
-        List<(string Name, Dictionary<string, LobbyMod>? Mods)> players = roster.EnumerateArray()
-            .Where(player => player.ValueKind == JsonValueKind.Object)
-            .Select(player =>
-            {
-                ulong.TryParse(RelayApi.ReadString(player, "netId"), out ulong id);
-                string name = RelayApi.ReadString(player, "name");
-                return (RelayNameDirectory.IsDisplayName(name, id) ? name : RelayText.Get("default.player"), ReadMods(player));
-            }).ToList();
-        var comparable = players.Where(player => player.Mods != null).ToList();
-        string[] unavailable = players.Where(player => player.Mods == null).Select(player => player.Name).ToArray();
-        if (unavailable.Length > 0)
+        List<(string Name, Dictionary<string, LobbyMod> Mods)> comparable = new();
+        foreach (JsonElement player in roster.EnumerateArray())
         {
-            rows.AddChild(MakeLabel(RelayText.Get("lobby.no_manifest", string.Join(", ", unavailable))));
+            if (player.ValueKind != JsonValueKind.Object || ReadMods(player) is not { } mods)
+            {
+                continue;
+            }
+
+            ulong.TryParse(RelayApi.ReadString(player, "netId"), out ulong id);
+            string name = RelayApi.ReadString(player, "name");
+            comparable.Add((RelayNameDirectory.IsDisplayName(name, id) ? name : RelayText.Get("default.player"), mods));
         }
-        foreach ((string name, Dictionary<string, LobbyMod>? mods) in comparable)
+        if (comparable.Count == 0)
+        {
+            rows.AddChild(MakeLabel(RelayText.Get("lobby.no_manifest")));
+        }
+        foreach ((string name, Dictionary<string, LobbyMod> mods) in comparable)
         {
             rows.AddChild(MakeLabel(name, new Color("d9b875"), 21));
-            if (mods!.Count == 0)
+            if (mods.Count == 0)
             {
                 rows.AddChild(MakeLabel(RelayText.Get("lobby.empty_manifest"), size: 19));
             }
@@ -736,9 +750,9 @@ internal sealed class RelayLobbyTools
         rows.AddChild(new HSeparator());
 
         List<(LobbyMod Mod, int Severity)> differences = new();
-        foreach (string id in comparable.SelectMany(player => player.Mods!.Keys).Distinct(StringComparer.OrdinalIgnoreCase))
+        foreach (string id in comparable.SelectMany(player => player.Mods.Keys).Distinct(StringComparer.OrdinalIgnoreCase))
         {
-            LobbyMod[] installed = comparable.Select(player => player.Mods!.GetValueOrDefault(id)).OfType<LobbyMod>().ToArray();
+            LobbyMod[] installed = comparable.Select(player => player.Mods.GetValueOrDefault(id)).OfType<LobbyMod>().ToArray();
             bool missing = installed.Length < comparable.Count;
             bool versionsDiffer = installed.Select(mod => mod.Version).Distinct(StringComparer.OrdinalIgnoreCase).Skip(1).Any();
             if (missing || versionsDiffer)
@@ -784,7 +798,7 @@ internal sealed class RelayLobbyTools
             };
             rows.AddChild(name);
             string detail = string.Join("  ·  ", comparable.Select(player =>
-                $"{player.Name}  {player.Mods!.GetValueOrDefault(mod.Id)?.Version ?? RelayText.Get("lobby.missing")}"));
+                $"{player.Name}  {player.Mods.GetValueOrDefault(mod.Id)?.Version ?? RelayText.Get("lobby.missing")}"));
             rows.AddChild(MakeLabel(RelayText.Get(severityKey) + "  ·  " + detail, color, 19));
             rows.AddChild(new HSeparator());
         }

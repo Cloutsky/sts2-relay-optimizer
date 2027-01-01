@@ -22,6 +22,15 @@ foreach ($role in $roles) {
     $null = Wait-Game $role 'relic choices' { param($s) $s.treasureHolders.Count -eq $roles.Count }
     $null = Send-Game $role pickRelic @{ index = 0 }
 }
+if ($Scenario -eq 'TreasureFightDisabled') {
+    $left = Wait-TreasureFight host -Finished
+    $right = Wait-TreasureFight client -Finished
+    if (!$left.winner -or $left.winner -ne $right.winner -or
+        ($left.rounds -join '/') -ne ($right.rounds -join '/')) {
+        throw 'Opting out did not produce one native treasure result.'
+    }
+    return @{ automatic = $true; winner = $left.winner; rounds = $left.rounds }
+}
 if ($roles.Count -eq 4) {
     foreach ($role in $roles) {
         $null = Wait-TreasureFight $role
