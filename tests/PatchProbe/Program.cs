@@ -1607,6 +1607,22 @@ try
         patchedMethods.Any(method => method.DeclaringType?.Name == "OneOffSynchronizer" && method.Name == "DoTreasureRoomRewards") &&
         patchedMethods.Any(method => method.DeclaringType?.Name == "RelicCmd" && method.Name == "Obtain");
 
+    var nextThrow = mod.GetType("Sts2RelayOptimizer.RelayTreasureFight", true)!.GetMethod("NextTurn", nonPublicStatic)!;
+    byte[] NextThrow(int?[] picks, byte[] active, byte[] moves) =>
+        (byte[])nextThrow.Invoke(null, [picks, active, moves])!;
+    int?[] fightPicks = [0, 1, 0, 1, 2, null, 0, 1];
+    var firstThrow = NextThrow(fightPicks, [], []);
+    // Three different hands tie on slot 0. On slot 1 two papers eliminate a rock.
+    var secondThrow = NextThrow(fightPicks, firstThrow, [0, 1, 1, 0, 255, 255, 2, 1]);
+    var thirdThrow = NextThrow(fightPicks, secondThrow, [2, 0, 1, 255, 255, 255, 1, 2]);
+    bool treasureFight = patchedMethods.Any(m => m.DeclaringType?.Name == "PickRelicAction" && m.Name == "ExecuteAction") &&
+        patchedMethods.Any(m => m.DeclaringType?.Name == "RelicPickingResult" && m.Name == "GenerateRelicFight") &&
+        patchedMethods.Any(m => m.DeclaringType == treasureSynchronizerType && m.Name == "PickRelicLocally") &&
+        firstThrow.AsSpan().SequenceEqual(new byte[] { 1, 1, 1, 1, 0, 0, 1, 1 }) &&
+        secondThrow.AsSpan().SequenceEqual(new byte[] { 2, 1, 2, 0, 0, 0, 2, 1 }) &&
+        thirdThrow.All(s => s == 0) &&
+        NextThrow([0, 1, null, null], [], []).All(s => s == 0);
+
     MethodInfo? titleName = titleInstructions.Cast<object>().Select(instruction => operand.GetValue(instruction))
         .OfType<MethodInfo>().SingleOrDefault(method => method.DeclaringType?.FullName ==
             "Sts2RelayOptimizer.RelaySettlementOrder+ExpandedPlayerNamePatch");
@@ -2361,7 +2377,7 @@ try
         $"blitz-shop-player-order={blitzShopPlayerOrder}; " +
         $"settled-treasure-packet={settledTreasurePacket}; " +
         $"settled-treasure-rewards={settledTreasureRewards}; " +
-        $"settled-treasure-entry={settledTreasureEntry}; " +
+        $"settled-treasure-entry={settledTreasureEntry}; treasure-fight={treasureFight}; " +
         $"resume-message={resumeMessageSchema && resumeRoundTrip}; " +
         $"host-close-preserves-data={hostClosePreservesData}; " +
         $"transport-disconnect-contracts={transportDisconnectContracts}; " +
@@ -2430,7 +2446,7 @@ try
         blitzShopPlayerOrder &&
         settledTreasurePacket &&
         settledTreasureRewards &&
-        settledTreasureEntry &&
+        settledTreasureEntry && treasureFight &&
         resumeMessageSchema &&
         resumeRoundTrip &&
         mapResumePacket &&

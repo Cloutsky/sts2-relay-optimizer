@@ -57,6 +57,8 @@ pwsh -File tests/RelaySmoke.ps1 -Port 39231 -ServerExecutable <服务器exe> -Ch
 ```powershell
 pwsh -File tests/Invoke-RejoinTest.ps1 -Scenario Lobby -ShowWindows -HoldSeconds 30
 pwsh -File tests/Invoke-RejoinTest.ps1 -Scenario LobbyReady
+pwsh -File tests/Invoke-RejoinTest.ps1 -Scenario TreasureFight -TimeoutSeconds 40
+pwsh -File tests/Invoke-RejoinTest.ps1 -Scenario FourPlayerTreasureFight -TimeoutSeconds 55
 pwsh -File tests/Invoke-RejoinTest.ps1 -Scenario QuickSl -TimeoutSeconds 60
 pwsh -File tests/Invoke-RejoinTest.ps1 -Scenario QuickSlDisabled -TimeoutSeconds 60
 pwsh -File tests/Invoke-RejoinTest.ps1 -Scenario RejoinQuickSl -TimeoutSeconds 60
@@ -89,6 +91,7 @@ $workshop = 'E:\SteamLibrary\steamapps\workshop\content\2868840'
 | `FirstCard` | 私有重连后打出一张已恢复的手牌并核对双方动作与 Checksum。可以用 `-Card <ID>` 指定已有手牌。 |
 | `EndTurn` | 私有重连后由两端按原版结束回合，核对下一回合。 |
 | `FourPlayerRejoin` | 四人局第二回合强制终止并重启一名客机。其余三人保持连接并比较出牌校验值。掉线者从私有入口回到原席位，四端核对其首张牌的校验值并进入同一下一回合。 |
+| `TreasureFight`、`FourPlayerTreasureFight` | 自动加载 `RejoinDriver/TreasureFight.cs`。双实例争抢同一遗物，先同出石头再布对剪刀。四人先淘汰两人，余下两人分别选随机和等待超时。各端核对原版手势记录、胜者、遗物入账及面板关闭。 |
 | `LargeRoomRejoin` | 只有房主开启内置大房。用独立缓冲区往返验证 16 席的入房回复和开局消息。实机核对目录容量、所有端的席号、开局、最后一席重启重连、出牌校验和下一回合。随后用游戏控制台跳转至篝火和宝箱，核对各端人物、休息选项和遗物槽位。 |
 | `LargeRoomLoad` | 两端关闭扩容开关，先开普通双人局。仅在本次测试资料中为存档补入 14 个离线席位，将真实客机放在第 16 席。重启后验证读档自动申请 16 席、客机按身份加入、两端完整名单与顺序一致。此用例只验证读档大厅，16 个进程同时开局需另跑 `LargeRoomRejoin -LargeRoomPlayers 16`。 |
 | `LargeRoomMismatch` | 两端都安装原模组和 RitsuLib，仅房主停用原模组。确认客机看到冲突说明，房主大厅及中继目录都只剩一席且仍可加入。 |

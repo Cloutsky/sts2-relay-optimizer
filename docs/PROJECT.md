@@ -26,6 +26,7 @@
 | 远古遗物已获得、牌或牌包还未选完 | `RelayPendingEventChoice.PrepareRelicContinuation / RestoreGeneratedOffersPatch`。 | 客户端探针核对原选择编号及候选生成入口。实机确认原牌序、分包和遗物只入账一次。 |
 | 远古或终局对白重连后重新播放或丢失选项 | `RelaySpecialEventResync.Capture / RestoreOptions` 保存特殊选项与终局对白。`RestoreLinesPatch / RememberLinePatch` 保留本机远古对白行号。 | 客户端探针检查特殊快照与原版界面入口。实机在中间台词重连、继续浏览，并核对远古治疗、遗物及终局开场效果。 |
 | Blitz 商店重连后商品、领取状态或次数错误 | `RelayBlitzShopResync.CaptureEntries / BuildInventory` 与 `RelayStateRestorer.BuildRestoredShopInventories / CaptureRestoredRoomFingerprint`。 | 客户端探针检查带参数的商品、领取事务门控和库存读回。实机在双方领取不同商品后重连，核对剩余次数、下一次领取和离店。 |
+| 宝箱争抢遗物时没有手势按钮、平局或胜者不一致 | `RelayTreasureFight.LastVote / CollectAsync / FollowHostAsync / ReplayMoves`，面板见 `RelayTreasureFightUi.cs`。核对握手能力、最后一票动作编号和双方的原版猜拳记录。 | 客户端探针检查多组争抢与跳过。双实例用 `TreasureFight`，四人淘汰、随机和超时用 `FourPlayerTreasureFight`。 |
 | 宝箱遗物结算后停在房间时无法重连 | `RelaySettledTreasureResync.CanCapture / RestorePresentation` 与 `RelayStateRestorer.CaptureTreasureRoom`。 | 客户端探针检查结算标记、奖励门控和恢复入口。实机在遗物结算后重连，核对金币、遗物和继续选路。 |
 | 战后已打开卡牌奖励时无法重连 | `RelayPendingCardReward.Capture / RestoreGroup / Start` 与 `RelayRewardRestorer.RestoreAsync`。 | 客户端探针核对未领和已领槽位、奖励组快照和选择编号。实机在队友仍保留奖励时重连，检查原候选和剩余物品。 |
 | 战后重抽或多选后重连丢进度 | `RelayPendingCardReward.CaptureProgress / InitializeChosenCards / ShouldContinue`。 | 客户端探针核对已选牌槽位、重抽标记、原版循环和房主判定消息。实机检查原候选、剩余选择和领取历史。 |

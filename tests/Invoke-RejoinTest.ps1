@@ -26,6 +26,7 @@ $builtInScenarios = @{
     LargeRoomRejoin = 'LimitBreakRejoin.ps1'
     LargeRoomMismatch = 'LargeRoomMismatch.ps1'
     LargeRoomLoad = 'LargeRoomLoad.ps1'
+    TreasureFight = 'TreasureFight.ps1'; FourPlayerTreasureFight = 'TreasureFight.ps1'
 }
 if (-not $Scenario) {
     throw "Choose -Scenario: $($builtInScenarios.Keys | Sort-Object | Join-String -Separator ', ') or pass a scenario script path."
@@ -41,7 +42,10 @@ $scenarioArguments = @{}
 if ($Card) { $scenarioArguments.Card = $Card }
 if ($Scenario -eq 'FourPlayerReturn') { $scenarioArguments.UseReturnMenu = $true }
 $clients = @('client')
-if ($Scenario -in @('FourPlayerRejoin', 'FourPlayerReturn')) { $clients += @('client2', 'client3') }
+if ($Scenario -in @('TreasureFight', 'FourPlayerTreasureFight') -and !$DriverExtension) {
+    $DriverExtension = Join-Path $PSScriptRoot 'RejoinDriver/TreasureFight.cs'
+}
+if ($Scenario -in @('FourPlayerRejoin', 'FourPlayerReturn', 'FourPlayerTreasureFight')) { $clients += @('client2', 'client3') }
 if ($Scenario -in @('LargeRoomQuickSl', 'LargeRoomRejoin', 'LimitBreakRejoin')) {
     $clients += @(2..($LargeRoomPlayers - 1) | ForEach-Object { "client$_" })
 }

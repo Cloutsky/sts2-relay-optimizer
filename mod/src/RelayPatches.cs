@@ -24,6 +24,8 @@ internal static class RelayPatches
         {
             __result.otherMods ??= new List<string>();
             RelayQuickSl.Advertise(__result.otherMods);
+            if (!__result.otherMods.Contains(RelayTreasureFight.Capability))
+                __result.otherMods.Add(RelayTreasureFight.Capability);
             if (RelayLargeRooms.Available && !__result.otherMods.Contains(RelayLargeRooms.Capability))
                 __result.otherMods.Add(RelayLargeRooms.Capability);
             if (!__result.otherMods.Contains(RelayLobbyChannel.Capability, StringComparer.Ordinal))
